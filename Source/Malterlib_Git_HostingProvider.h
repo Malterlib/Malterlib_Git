@@ -819,6 +819,14 @@ namespace NMib::NGit
 			NTime::CTime m_Expires; // Invalid for a token that doesn't expire on its own
 		};
 
+		struct CCreateAccessToken
+		{
+			// If the login selects an installation, leave this empty or match its account login. Otherwise use the first repository's owner or the organization if the list is empty.
+			NStr::CStr m_Owner;
+			NContainer::TCVector<NStr::CStr> m_Repositories; // Use unqualified names. An empty list keeps all installation repositories in scope.
+			NEncoding::CJsonSorted m_Permissions;            // Map permission names to level strings. An unset value keeps the permissions granted to the installation.
+		};
+
 		/// An installation token restricted to a subset of the installation's permissions and repositories
 		struct CRestrictedAccessTokenRequest
 		{
@@ -1009,6 +1017,8 @@ namespace NMib::NGit
 		// The token the provider authenticates with, renewed first when it is about to expire. Lets tools outside the provider,
 		// such as git and command line clients, act as the same identity.
 		virtual NConcurrency::TCFuture<CAccessToken> f_GetAccessToken() = 0;
+
+		virtual NConcurrency::TCFuture<CAccessToken> f_CreateAccessToken(CCreateAccessToken _Request) = 0;
 
 		virtual NConcurrency::TCFuture<CGetRepository> f_CreateRepository(CCreateRepository _CreateRepository) = 0;
 		virtual NConcurrency::TCFuture<CGetRepository> f_ForkRepository(NStr::CStr _Repository, CForkRepository _ForkRepository) = 0;

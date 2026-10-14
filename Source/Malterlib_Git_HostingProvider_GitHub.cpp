@@ -24,9 +24,10 @@ namespace NMib::NGit
 	}
 
 	/// _LoginDetails is {"Token": "..."} for a token GitHub issued to a user, or a GitHub App installation:
-	/// {"App": {"AppID": "...", "PrivateKey": "<PEM>", "InstallationID": "..."}}, with "Repository": "owner/name" in place of
-	/// "InstallationID" to look up the installation. Use "PrivateKeyFile" in place of "PrivateKey" to read the PEM from disk.
-	/// To reuse an installation token until renewal is needed, pass "Token" and the date "TokenExpires".
+	/// {"App": {"AppID": "...", "PrivateKey": "<PEM>", "InstallationID": "..."}}. Supply "PrivateKeyFile" in place of "PrivateKey" to read the PEM from disk.
+	/// The App selects its installation by "InstallationID", then by "Repository" ("owner/name"), then by organization "Owner".
+	/// Token renewal requires one of those fields. To reuse an installation token, supply "Token" and the date "TokenExpires" beside
+	/// "App". The provider reuses the token while its remaining lifetime exceeds gc_AccessTokenRenewMargin seconds.
 	/// Only the most recent login attempt can change the credentials. If it fails, the provider is logged out.
 	TCFuture<void> CGitHostingProvider_GitHub::f_Login(CEJsonSorted _LoginDetails)
 	{
@@ -81,7 +82,7 @@ namespace NMib::NGit
 		if (!pApp->f_IsObject())
 			co_return DMibErrorInstance("The GitHub App login must be an object");
 
-		if (auto UnrecognizedKey = fg_UnrecognizedKey(*pApp, {"AppID", "InstallationID", "Repository", "PrivateKey", "PrivateKeyFile"}))
+		if (auto UnrecognizedKey = fg_UnrecognizedKey(*pApp, {"AppID", "InstallationID", "Repository", "Owner", "PrivateKey", "PrivateKeyFile"}))
 			co_return DMibErrorInstance("Unrecognized key '{}' in the GitHub App login"_f << *UnrecognizedKey);
 
 		for (auto &Member : pApp->f_Object())
@@ -94,12 +95,18 @@ namespace NMib::NGit
 		AppLogin.m_AppID = pApp->f_GetMemberValue("AppID", "").f_String();
 		AppLogin.m_InstallationID = pApp->f_GetMemberValue("InstallationID", "").f_String();
 		AppLogin.m_Repository = pApp->f_GetMemberValue("Repository", "").f_String();
+		AppLogin.m_Owner = pApp->f_GetMemberValue("Owner", "").f_String();
 
 		if (AppLogin.m_AppID.f_IsEmpty())
 			co_return DMibErrorInstance("The GitHub App login has no AppID");
 
-		if (AppLogin.m_InstallationID.f_IsEmpty() && AppLogin.m_Repository.f_IsEmpty())
-			co_return DMibErrorInstance("The GitHub App login needs an InstallationID, or a Repository to find the installation from");
+		// An explicit InstallationID takes precedence, so only a repository lookup requires a valid Repository value.
+		if (AppLogin.m_Repository && AppLogin.m_InstallationID.f_IsEmpty())
+		{
+			auto iSlash = AppLogin.m_Repository.f_FindChar('/');
+			if (iSlash <= 0 || iSlash == AppLogin.m_Repository.f_GetLen() - 1)
+				co_return DMibErrorInstance("The GitHub App login's Repository '{}' isn't of the form owner/name"_f << AppLogin.m_Repository);
+		}
 
 		{
 			CStr PrivateKey = pApp->f_GetMemberValue("PrivateKey", "").f_String();
