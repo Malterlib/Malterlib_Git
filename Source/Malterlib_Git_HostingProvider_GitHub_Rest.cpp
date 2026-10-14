@@ -442,8 +442,23 @@ namespace NMib::NGit
 
 		CStr PageUrl = Url.f_Encode();
 
+		// All pages must use credentials from one login. fp_Request can suspend before it takes the login it sends with.
+		uint64 const LoginGeneration = mp_LoginGeneration;
+		auto fLoginChangedError = [&]() -> CExceptionPointer
+			{
+				if (mp_LoginGeneration == LoginGeneration)
+					return {};
+
+				return DMibErrorInstance("{}: The GitHub login changed while the result was being requested"_f << _ErrorDescription);
+			}
+		;
+
 		while (PageUrl)
 		{
+			// fp_Request renews the token of the current login, which would be a replacement login once the login changed between pages.
+			if (auto pError = fLoginChangedError())
+				co_return fg_Move(pError);
+
 			auto Result = co_await fp_Request
 				(
 					CGitHubRequestLimiter::mc_ReadPoints
@@ -456,6 +471,9 @@ namespace NMib::NGit
 					}
 				)
 			;
+
+			if (auto pError = fLoginChangedError())
+				co_return fg_Move(pError);
 
 			PageUrl.f_Clear();
 
