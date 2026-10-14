@@ -144,8 +144,11 @@ namespace NMib::NGit
 		co_return {};
 	}
 
-	/// The installation of the GitHub App login, looked up from its repository the first time when the login didn't name it
-	TCFuture<CStr> CGitHostingProvider_GitHub::fp_InstallationID()
+	/// Returns the installation ID selected by the App login. If the login selects no installation, the function requires _FallbackOwner
+	/// and looks up _FallbackOwner/_FallbackRepository, or the organization _FallbackOwner when _FallbackRepository is empty. An
+	/// installation found from these parameters must have an account login that matches _FallbackOwner.
+	/// An ID resolved from request parameters is local to that request because a later request can select a different installation.
+	TCFuture<CStr> CGitHostingProvider_GitHub::fp_InstallationID(CStr _FallbackOwner, CStr _FallbackRepository)
 	{
 		if (!mp_AppLogin)
 			co_return DMibErrorInstance("Not logged in as a GitHub App");
@@ -154,12 +157,130 @@ namespace NMib::NGit
 			co_return mp_AppLogin->m_InstallationID;
 
 		uint64 LoginGeneration = mp_LoginGeneration;
-		CStr Repository = mp_AppLogin->m_Repository;
+		bool bFromLogin = true;
+
+		CStr Path;
+		CStr Target;
+		if (mp_AppLogin->m_Repository)
+		{
+			Target = mp_AppLogin->m_Repository;
+			Path = "repos/{}/installation"_f << Target;
+		}
+		else if (mp_AppLogin->m_Owner)
+		{
+			Target = mp_AppLogin->m_Owner;
+			Path = "orgs/{}/installation"_f << Target;
+		}
+		else if (_FallbackOwner)
+		{
+			bFromLogin = false;
+			Target = _FallbackRepository ? CStr("{}/{}"_f << _FallbackOwner << _FallbackRepository) : _FallbackOwner;
+
+			auto CaptureScope = co_await g_CaptureExceptions;
+			Path = fs_FallbackInstallationPath(_FallbackOwner, _FallbackRepository);
+		}
+		else
+			co_return DMibErrorInstance("The GitHub App login has no InstallationID, Repository or Owner to find the installation from");
+
+		auto Installation = co_await fp_AppApi(CHttpClientActor::EMethod_GET, Path, "Failed to find the GitHub App installation for {}"_f << Target, 200);
+
+		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
+			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
+
+		uint64 ID = fsp_GetJsonUnsigned(Installation, "id");
+		if (!ID)
+			co_return DMibErrorInstance("GitHub returned no installation id for the GitHub App on {}"_f << Target);
+
+		CStr InstallationID = "{}"_f << ID;
+
+		if (!bFromLogin)
+		{
+			CStr Account;
+			if (auto *pAccount = Installation.f_GetMember("account", EJsonType_Object))
+				Account = fsp_GetJsonString(*pAccount, "login");
+
+			// An absent account login would bypass owner verification because fs_CheckAccessTokenOwner skips comparisons with empty names.
+			if (Account.f_IsEmpty())
+				co_return DMibErrorInstance("GitHub returned no account login for the GitHub App installation on {}"_f << Target);
+
+			if (auto pError = fs_CheckAccessTokenOwner(_FallbackOwner, Account))
+				co_return fg_Move(pError);
+		}
+		else
+		{
+			mp_AppLogin->m_InstallationID = InstallationID;
+			mp_AppLogin->m_InstallationTargetType = fsp_GetJsonString(Installation, "target_type");
+		}
+
+		co_return InstallationID;
+	}
+
+	/// Returns the installation lookup path for _Owner/_Repository, or for the organization _Owner when _Repository is empty.
+	/// Throws for empty path segments, dot segments, or characters outside ASCII letters, digits, '-', '_' and '.'. These checks keep
+	/// request data within the intended endpoint.
+	CStr CGitHostingProvider_GitHub::fs_FallbackInstallationPath(CStr const &_Owner, CStr const &_Repository)
+	{
+		auto fCheckName = [](CStr const &_Name, ch8 const *_pKind)
+			{
+				bool bValid = !_Name.f_IsEmpty() && _Name != "." && _Name != "..";
+				for (aint iChar = 0; bValid && iChar < _Name.f_GetLen(); ++iChar)
+				{
+					ch8 Char = _Name[iChar];
+					bValid = (Char >= 'a' && Char <= 'z') || (Char >= 'A' && Char <= 'Z') || (Char >= '0' && Char <= '9') || Char == '-' || Char == '_' || Char == '.';
+				}
+
+				if (!bValid)
+					DMibError("'{}' isn't a valid GitHub {} name"_f << _Name << _pKind);
+			}
+		;
+
+		fCheckName(_Owner, "owner");
+		if (_Repository.f_IsEmpty())
+			return "orgs/{}/installation"_f << _Owner;
+
+		fCheckName(_Repository, "repository");
+		return "repos/{}/{}/installation"_f << _Owner << _Repository;
+	}
+
+	/// Compares account names case-insensitively, as GitHub does. An empty name skips the comparison.
+	CExceptionPointer CGitHostingProvider_GitHub::fs_CheckAccessTokenOwner(CStr const &_RequestOwner, CStr const &_InstallationOwner)
+	{
+		if (_RequestOwner.f_IsEmpty() || _InstallationOwner.f_IsEmpty() || _RequestOwner.f_CmpNoCase(_InstallationOwner) == 0)
+			return nullptr;
+
+		return DMibErrorInstance("The access token request is for the owner '{}', but the GitHub App login's installation belongs to '{}'"_f << _RequestOwner << _InstallationOwner);
+	}
+
+	/// GitHub cannot restrict an enterprise installation token to particular repositories or permissions.
+	CExceptionPointer CGitHostingProvider_GitHub::fs_CheckAccessTokenScope(bool _bScoped, CStr const &_InstallationTargetType)
+	{
+		if (!_bScoped || _InstallationTargetType.f_CmpNoCase("Enterprise") != 0)
+			return nullptr;
+
+		return DMibErrorInstance
+			(
+				"The access token request limits repositories or permissions, but the GitHub App login's installation is an enterprise installation, "
+				"whose tokens GitHub can't limit"
+			)
+		;
+	}
+
+	/// Looks up the installation identified by m_InstallationID and caches its target type for scope checks, even when GitHub supplies
+	/// no account login. Returns the target type and any account login. Another login can replace or clear mp_AppLogin before the
+	/// caller resumes, so use the returned values when the await completes.
+	auto CGitHostingProvider_GitHub::fp_LookUpLoginInstallation() -> TCFuture<CLoginInstallation>
+	{
+		if (!mp_AppLogin)
+			co_return DMibErrorInstance("Not logged in as a GitHub App");
+
+		uint64 LoginGeneration = mp_LoginGeneration;
+		CStr InstallationID = mp_AppLogin->m_InstallationID;
+
 		auto Installation = co_await fp_AppApi
 			(
 				CHttpClientActor::EMethod_GET
-				, "repos/{}/installation"_f << Repository
-				, "Failed to find the GitHub App installation for {}"_f << Repository
+				, "app/installations/{}"_f << InstallationID
+				, "Failed to get the GitHub App installation {}"_f << InstallationID
 				, 200
 			)
 		;
@@ -167,13 +288,76 @@ namespace NMib::NGit
 		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
 			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
 
-		uint64 ID = fsp_GetJsonUnsigned(Installation, "id");
-		if (!ID)
-			co_return DMibErrorInstance("GitHub returned no installation id for the GitHub App on {}"_f << Repository);
+		CStr TargetType = fsp_GetJsonString(Installation, "target_type");
+		if (TargetType.f_IsEmpty())
+			co_return DMibErrorInstance("GitHub returned no target type for the GitHub App installation {}"_f << InstallationID);
 
-		mp_AppLogin->m_InstallationID = "{}"_f << ID;
+		mp_AppLogin->m_InstallationTargetType = TargetType;
 
-		co_return mp_AppLogin->m_InstallationID;
+		CLoginInstallation LoginInstallation;
+		LoginInstallation.m_TargetType = TargetType;
+
+		if (auto *pAccount = Installation.f_GetMember("account", EJsonType_Object))
+			LoginInstallation.m_Owner = fsp_GetJsonString(*pAccount, "login");
+
+		co_return fg_Move(LoginInstallation);
+	}
+
+	/// Fetches the installation account login on each call because the account can be renamed. Returns an empty string when the
+	/// App login selects no installation and fails if the selected installation has no account login, as with enterprise installations.
+	TCFuture<CStr> CGitHostingProvider_GitHub::fp_InstallationOwner()
+	{
+		if (!mp_AppLogin)
+			co_return DMibErrorInstance("Not logged in as a GitHub App");
+
+		if (!mp_AppLogin->m_InstallationID && !mp_AppLogin->m_Repository && !mp_AppLogin->m_Owner)
+			co_return {};
+
+		CStr InstallationID = co_await fp_InstallationID({}, {});
+
+		auto LoginInstallation = co_await fp_LookUpLoginInstallation();
+
+		if (LoginInstallation.m_Owner.f_IsEmpty())
+			co_return DMibErrorInstance("GitHub returned no account login for the GitHub App installation {} of type {}"_f << InstallationID << LoginInstallation.m_TargetType);
+
+		co_return fg_Move(LoginInstallation.m_Owner);
+	}
+
+	/// Rejects scope limits for the login's enterprise installation. Call after fp_InstallationID resolves the installation. While
+	/// the login stays current, an empty cached ID means the request selected the installation. That lookup requires a nonempty
+	/// account login that matches the requested owner.
+	TCFuture<void> CGitHostingProvider_GitHub::fp_CheckLoginInstallationScope(bool _bScoped)
+	{
+		if (!_bScoped || !mp_AppLogin || mp_AppLogin->m_InstallationID.f_IsEmpty())
+			co_return {};
+
+		CStr TargetType = mp_AppLogin->m_InstallationTargetType;
+		if (TargetType.f_IsEmpty())
+			TargetType = (co_await fp_LookUpLoginInstallation()).m_TargetType;
+
+		if (auto pError = fs_CheckAccessTokenScope(_bScoped, TargetType))
+			co_return fg_Move(pError);
+
+		co_return {};
+	}
+
+	/// An unset _Permissions keeps the installation permissions. When supplied, _Permissions must be an object mapping permission
+	/// names to string levels.
+	CExceptionPointer CGitHostingProvider_GitHub::fs_CheckAccessTokenPermissions(CJsonSorted const &_Permissions)
+	{
+		if (!_Permissions.f_IsValid())
+			return nullptr;
+
+		if (!_Permissions.f_IsObject())
+			return DMibErrorInstance("The access token request's permissions must be an object of permission names to levels, such as {\"contents\": \"read\"}");
+
+		for (auto &Permission : _Permissions.f_Object())
+		{
+			if (!Permission.f_Value().f_IsString())
+				return DMibErrorInstance("The access token request's permission '{}' needs a level such as \"read\""_f << Permission.f_Name());
+		}
+
+		return nullptr;
 	}
 
 	/// Creates a new installation token for the GitHub App login
@@ -186,7 +370,7 @@ namespace NMib::NGit
 			}
 		;
 
-		CStr InstallationID = co_await fp_InstallationID();
+		CStr InstallationID = co_await fp_InstallationID({}, {});
 
 		auto Token = co_await fp_AppApi(CHttpClientActor::EMethod_POST, "app/installations/{}/access_tokens"_f << InstallationID, "Failed to create a GitHub App installation token", 201);
 
@@ -229,14 +413,23 @@ namespace NMib::NGit
 		return Json;
 	}
 
-	/// A new installation token with at most the permissions and repositories of _Request. GitHub refuses a permission the installation
-	/// doesn't have. The provider keeps using its own token.
+	/// Returns a token for the caller to use with the installation selected by the App login. The provider uses its own token when
+	/// it authenticates as an installation. Each nonempty list limits the token to the specified permissions or repositories.
+	/// An empty list retains all installation permissions or repositories, respectively. GitHub rejects permissions outside the
+	/// installation grant. Enterprise installations support only unrestricted tokens.
 	auto CGitHostingProvider_GitHub::f_CreateRestrictedAccessToken(CRestrictedAccessTokenRequest _Request) -> TCFuture<CAccessToken>
 	{
 		if (!mp_AppLogin)
 			co_return DMibErrorInstance("A restricted access token needs a GitHub App login");
 
-		CStr InstallationID = co_await fp_InstallationID();
+		uint64 LoginGeneration = mp_LoginGeneration;
+
+		CStr InstallationID = co_await fp_InstallationID({}, {});
+
+		co_await fp_CheckLoginInstallationScope(!_Request.m_Permissions.f_IsEmpty() || !_Request.m_Repositories.f_IsEmpty());
+
+		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
+			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
 
 		auto Token = co_await fp_AppApi
 			(
@@ -247,6 +440,9 @@ namespace NMib::NGit
 				, fs_RestrictedAccessTokenJson(_Request)
 			)
 		;
+
+		if (mp_LoginGeneration != LoginGeneration)
+			co_return DMibErrorInstance("The GitHub login changed while a restricted GitHub App installation token was being created");
 
 		CAccessToken AccessToken;
 		AccessToken.m_Token = fsp_GetJsonString(Token, "token");
@@ -265,6 +461,72 @@ namespace NMib::NGit
 		AccessToken.m_Token = mp_Token;
 		if (mp_AppLogin)
 			AccessToken.m_Expires = mp_AppLogin->m_TokenExpires;
+
+		co_return fg_Move(AccessToken);
+	}
+
+	/// Returns an installation token for the caller with optional repository and permission limits. The provider uses its own token when
+	/// it authenticates as an installation. If the login selects no installation, _Request.m_Owner identifies the first
+	/// repository's owner or, with an empty repository list, the organization.
+	/// For a login-selected installation, a supplied owner must match the current account login. Leave the owner empty when GitHub
+	/// returns no account login. Requests for the login's enterprise installation require an unrestricted token.
+	auto CGitHostingProvider_GitHub::f_CreateAccessToken(CCreateAccessToken _Request) -> TCFuture<CAccessToken>
+	{
+		if (!mp_AppLogin)
+			co_return DMibErrorInstance("Creating a GitHub access token needs a GitHub App login");
+
+		// An unset permission level would throw on the HTTP client actor when it serializes the request body.
+		if (auto pError = fs_CheckAccessTokenPermissions(_Request.m_Permissions))
+			co_return fg_Move(pError);
+
+		uint64 LoginGeneration = mp_LoginGeneration;
+
+		if (_Request.m_Owner)
+		{
+			CStr InstallationOwner = co_await fp_InstallationOwner();
+			if (auto pError = fs_CheckAccessTokenOwner(_Request.m_Owner, InstallationOwner))
+				co_return fg_Move(pError);
+		}
+
+		CStr FirstRepository = _Request.m_Repositories.f_IsEmpty() ? CStr() : _Request.m_Repositories[0];
+		CStr InstallationID = co_await fp_InstallationID(_Request.m_Owner, FirstRepository);
+
+		co_await fp_CheckLoginInstallationScope(!_Request.m_Repositories.f_IsEmpty() || _Request.m_Permissions.f_IsObject());
+
+		// The installation ID and the JWT must come from the same login.
+		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
+			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
+
+		CJsonSorted Body(EJsonType_Object);
+		if (!_Request.m_Repositories.f_IsEmpty())
+		{
+			auto &Repositories = Body["repositories"];
+			for (auto &Repository : _Request.m_Repositories)
+				Repositories.f_Insert(Repository);
+		}
+
+		if (_Request.m_Permissions.f_IsObject())
+			Body["permissions"] = fg_Move(_Request.m_Permissions);
+
+		auto Token = co_await fp_AppApi
+			(
+				CHttpClientActor::EMethod_POST
+				, "app/installations/{}/access_tokens"_f << InstallationID
+				, "Failed to create a GitHub App installation token"
+				, 201
+				, fg_Move(Body)
+			)
+		;
+
+		// The App credentials that authorized the request can be replaced while GitHub issues the installation token.
+		if (mp_LoginGeneration != LoginGeneration)
+			co_return DMibErrorInstance("The GitHub login changed while a GitHub App installation token was being created");
+
+		CAccessToken AccessToken;
+		AccessToken.m_Token = fsp_GetJsonString(Token, "token");
+		AccessToken.m_Expires = fsp_GetJsonTime(Token, "expires_at");
+		if (AccessToken.m_Token.f_IsEmpty() || !AccessToken.m_Expires.f_IsValid())
+			co_return DMibErrorInstance("GitHub returned no installation token or expiry for the GitHub App");
 
 		co_return fg_Move(AccessToken);
 	}
