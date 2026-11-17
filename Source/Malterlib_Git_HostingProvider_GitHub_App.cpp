@@ -74,7 +74,7 @@ namespace NMib::NGit
 			fs_CreateAppJwt(AppID, PrivateKey, NTime::CTime::fs_NowUTC());
 		}
 
-		CStr Url = NWeb::NHTTP::CURL("https://api.github.com/{}"_f << _Path).f_Encode();
+		CStr Url = NWeb::NHTTP::CUrl("https://api.github.com/{}"_f << _Path).f_Encode();
 
 		if (_Method == CHttpClientActor::EMethod_POST && !_PostBody.f_IsValid())
 			_PostBody = CJsonSorted(EJsonType_Object);

@@ -136,7 +136,7 @@ namespace NMib::NGit
 	{
 		auto RepositorySlug = co_await fp_SplitRepositorySlug(_Repository);
 
-		CStr Url = NWeb::NHTTP::CURL("https://api.github.com/repos/{}/{}/actions/jobs/{}/logs"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name << _JobID).f_Encode();
+		CStr Url = NWeb::NHTTP::CUrl("https://api.github.com/repos/{}/{}/actions/jobs/{}/logs"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name << _JobID).f_Encode();
 
 		// Not streamed, so an error keeps its body, which tells a secondary rate limit from other refusals
 		auto Result = co_await fp_Request
