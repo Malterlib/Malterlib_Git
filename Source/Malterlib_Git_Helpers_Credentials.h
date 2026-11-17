@@ -8,7 +8,7 @@
 
 namespace NMib::NGit
 {
-	NConcurrency::TCFuture<NStr::CStr> fg_GetGitCredentials(NWeb::NHTTP::CURL _Url, NStr::CStr _WorkingDirectory, bool _bAllowInteractive = true, CSystemEnvironment _Environment = {});
+	NConcurrency::TCFuture<NStr::CStr> fg_GetGitCredentials(NWeb::NHTTP::CUrl _Url, NStr::CStr _WorkingDirectory, bool _bAllowInteractive = true, CSystemEnvironment _Environment = {});
 }
 
 #ifndef DMibPNoShortCuts
