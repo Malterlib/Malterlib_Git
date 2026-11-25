@@ -850,6 +850,33 @@ namespace NMib::NGit
 		co_return {};
 	}
 
+	/// Uses the listing to identify rulesets that belong to this repository. Inherited rulesets are outside the scope of policy deletion.
+	auto CGitHostingProvider_GitHub::f_GetGenericRulesetNames(CStr _Repository) -> TCFuture<TCMap<CStr, CStr>>
+	{
+		co_await ECoroutineFlag_CaptureMalterlibExceptions;
+
+		auto RepositorySlug = co_await fp_SplitRepositorySlug(_Repository);
+
+		auto const Rulesets = co_await fp_RestApi
+			(
+				"repos/{}/{}/rulesets"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name
+				, "Failed to get rulesets from repository '{}'"_f << _Repository
+				, {{"includes_parents", "false"}}
+			)
+		;
+
+		auto CaptureScope = co_await (g_CaptureExceptions % ("Error parsing rulesets for repository '{}'"_f << _Repository));
+
+		TCMap<CStr, CStr> Names;
+		for (auto &Ruleset : Rulesets.f_Array())
+		{
+			if (fsp_GetJsonString(Ruleset, "source_type") == "Repository")
+				Names[CStr::fs_ToStr(Ruleset["id"].f_Integer())] = Ruleset["name"].f_String();
+		}
+
+		co_return fg_Move(Names);
+	}
+
 	TCFuture<void> CGitHostingProvider_GitHub::f_DeleteGenericRuleset(CStr _Repository, CStr _ID)
 	{
 		auto RepositorySlug = co_await fp_SplitRepositorySlug(_Repository);

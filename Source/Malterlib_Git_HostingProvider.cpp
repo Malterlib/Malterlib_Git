@@ -116,6 +116,43 @@ namespace NMib::NGit
 		return (m_Name && m_Name == _Right.m_Name) || (m_ID && m_ID == _Right.m_ID);
 	}
 
+	/// Returns branch patterns keyed by rule ID. Providers can override this to delete rules whose details they cannot read.
+	auto CGitHostingProvider::f_GetBranchProtectionRulePatterns(NStr::CStr _Repository) -> NConcurrency::TCFuture<NContainer::TCMap<NStr::CStr, NStr::CStr>>
+	{
+		auto Rules = co_await f_GetBranchProtectionRules(_Repository);
+
+		NContainer::TCMap<NStr::CStr, NStr::CStr> Patterns;
+		for (auto &Rule : Rules)
+		{
+			if (Rule.m_Pattern)
+				Patterns[Rules.fs_GetKey(Rule)] = *Rule.m_Pattern;
+		}
+
+		co_return fg_Move(Patterns);
+	}
+
+	/// Checks the ID lookups for a create, or for an update when _RuleID is set, without writing the rule.
+	/// Providers that need IDs report lookup failures here so a preview can surface them.
+	auto CGitHostingProvider::f_ResolveBranchProtectionRuleIDs(NStr::CStr _Repository, NStorage::TCOptional<NStr::CStr> _RuleID, CBranchProtectionRule _Rule) -> NConcurrency::TCFuture<void>
+	{
+		co_return {};
+	}
+
+	/// Returns repository-owned ruleset names keyed by ID. Providers can override this to list names without decoding ruleset details.
+	auto CGitHostingProvider::f_GetGenericRulesetNames(NStr::CStr _Repository) -> NConcurrency::TCFuture<NContainer::TCMap<NStr::CStr, NStr::CStr>>
+	{
+		auto Rulesets = co_await f_GetGenericRulesets(_Repository);
+
+		NContainer::TCMap<NStr::CStr, NStr::CStr> Names;
+		for (auto &Ruleset : Rulesets)
+		{
+			if (Ruleset.m_Name)
+				Names[Rulesets.fs_GetKey(Ruleset)] = *Ruleset.m_Name;
+		}
+
+		co_return fg_Move(Names);
+	}
+
 	NContainer::TCMap<NStr::CStr, NStr::CStr> CGitHostingProvider::fs_EnumHostingProviders()
 	{
 		NMib::CRunTimeObjectInfo * const pHostingProviders = fg_GetRuntimeTypeInfo("NMib::NGit::ICGitHostingProviderFactory");
