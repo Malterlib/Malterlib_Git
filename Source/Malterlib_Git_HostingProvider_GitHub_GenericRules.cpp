@@ -11,6 +11,19 @@ namespace NMib::NGit
 	{
 		using CProvider = CGitHostingProvider;
 
+		/// At least one ownership field is required. If present, source_type must be Repository and source must match the repository slug, ignoring case.
+		bool fg_IsRepositoryRuleset(CJsonSorted const &_Ruleset, CStr const &_Repository)
+		{
+			auto *pSource = _Ruleset.f_GetMember("source", EJsonType_String);
+			if (pSource && pSource->f_String().f_CmpNoCase(_Repository) != 0)
+				return false;
+
+			if (auto *pSourceType = _Ruleset.f_GetMember("source_type", EJsonType_String))
+				return pSourceType->f_String() == "Repository";
+
+			return pSource != nullptr;
+		}
+
 		/// Flag unknown operators so the default `contains` cannot be written back.
 		CProvider::CStringMatch fg_ParseStringMatch(CJsonSorted const *_pParameters, TCVector<CStr> &o_UnmanageableReasons)
 		{
@@ -764,29 +777,28 @@ namespace NMib::NGit
 		co_return co_await fp_ResolveGenericRulesetIDs(RepositorySlug.m_Owner, fg_Move(_Ruleset));
 	}
 
+	/// Fetches details only for rulesets identified as repository-owned in the listing.
+	/// If the details cannot confirm ownership, the ruleset is skipped during policy updates.
 	auto CGitHostingProvider_GitHub::f_GetGenericRulesets(NStr::CStr _Repository) -> NConcurrency::TCFuture<NContainer::TCMap<NStr::CStr, CGenericRuleset>>
 	{
 		co_await ECoroutineFlag_CaptureMalterlibExceptions;
 
+		auto RulesetNames = co_await f_GetGenericRulesetNames(_Repository);
+
 		auto CaptureScope = co_await (g_CaptureExceptions % ("Error parsing rulesets for repository '{}'"_f << _Repository));
 
 		auto RepositorySlug = co_await fp_SplitRepositorySlug(_Repository);
-
-		auto const RuleSetEnum = co_await
-			(
-				fp_RestApi("repos/{}/{}/rulesets"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name, "Failed to get rulesets from repository '{}'"_f << _Repository)
-			)
-		;
+		CStr RepositoryName = "{}/{}"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name;
 
 		NContainer::TCMap<NStr::CStr, CGenericRuleset> OutRulesets;
 
 		TCFutureVector<CJsonSorted> Results;
 
-		for (auto &Rule : RuleSetEnum.f_Array())
+		for (auto &Name : RulesetNames)
 		{
 			fp_RestApi
 				(
-					"repos/{}/{}/rulesets/{}"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name << Rule["id"].f_Integer()
+					"repos/{}/{}/rulesets/{}"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name << RulesetNames.fs_GetKey(Name)
 					, "Failed to get ruleset from repository '{}'"_f << _Repository
 				)
 				> Results
@@ -797,13 +809,15 @@ namespace NMib::NGit
 
 		for (auto &Ruleset : Rulesets)
 		{
-			if (auto *pSourceType = Ruleset.f_GetMember("source_type"))
-			{
-				if (*pSourceType != "Repository")
-					continue;
-			}
+			auto SourceType = fsp_GetJsonString(Ruleset, "source_type");
+			if (!SourceType.f_IsEmpty() && SourceType != "Repository")
+				continue;
 
-			OutRulesets[CStr::fs_ToStr(Ruleset["id"].f_Integer())] = fs_ParseGenericRuleset(Ruleset);
+			auto &OutRuleset = OutRulesets[CStr::fs_ToStr(Ruleset["id"].f_Integer())];
+			OutRuleset = fs_ParseGenericRuleset(Ruleset);
+
+			if (!fg_IsRepositoryRuleset(Ruleset, RepositoryName))
+				OutRuleset.m_UnmanageableReasons.f_Insert("Details that don't say whose ruleset it is");
 		}
 
 		co_return fg_Move(OutRulesets);
@@ -899,10 +913,12 @@ namespace NMib::NGit
 
 		auto CaptureScope = co_await (g_CaptureExceptions % ("Error parsing rulesets for repository '{}'"_f << _Repository));
 
+		CStr RepositoryName = "{}/{}"_f << RepositorySlug.m_Owner << RepositorySlug.m_Name;
+
 		TCMap<CStr, CStr> Names;
 		for (auto &Ruleset : Rulesets.f_Array())
 		{
-			if (fsp_GetJsonString(Ruleset, "source_type") == "Repository")
+			if (fg_IsRepositoryRuleset(Ruleset, RepositoryName))
 				Names[CStr::fs_ToStr(Ruleset["id"].f_Integer())] = Ruleset["name"].f_String();
 		}
 
