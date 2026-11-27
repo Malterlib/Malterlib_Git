@@ -80,6 +80,13 @@ namespace NMib::NGit
 				// Preserve settings the policy cannot express. Parameters are carried forward only with their rules.
 				pWantedRuleset->m_Unmodelled = Ruleset.m_Unmodelled;
 
+				// GitHub replaces both ref filters when a request supplies conditions. Carry forward an omitted filter when sending the other.
+				// Omit conditions if the policy supplies neither filter so edits made after the read survive.
+				if (pWantedRuleset->m_IncludeRefNames && !pWantedRuleset->m_ExcludeRefNames)
+					pWantedRuleset->m_ExcludeRefNames = Ruleset.m_ExcludeRefNames;
+				else if (pWantedRuleset->m_ExcludeRefNames && !pWantedRuleset->m_IncludeRefNames)
+					pWantedRuleset->m_IncludeRefNames = Ruleset.m_IncludeRefNames;
+
 				*pWantedRuleset = co_await _Context.m_HostingProvider(&CGitHostingProvider::f_PopulateGenericRulesetIDs, _Context.m_Repository, fg_Move(*pWantedRuleset));
 
 				// Omitting AllowedMergeMethods in the policy preserves the current methods.
