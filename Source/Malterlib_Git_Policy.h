@@ -38,6 +38,9 @@ namespace NMib::NGit
 		NConcurrency::TCUnsafeFuture<void> fp_RemoveOther_BranchProtection(CApplyPolicyContext const &_Context, NEncoding::CEJsonSorted const &_BranchProtection);
 		NConcurrency::TCUnsafeFuture<void> fp_RemoveOther_GenericRules(CApplyPolicyContext const &_Context, NEncoding::CEJsonSorted const &_Rules);
 	};
+
+	NEncoding::CEJsonSorted fg_ResolveRepositoryPolicy(NEncoding::CEJsonSorted const &_Fragments, NEncoding::CEJsonSorted const &_Policy);
+	void fg_ValidateRepositoryPolicyFragments(NEncoding::CEJsonSorted const &_Fragments);
 }
 
 #ifndef DMibPNoShortCuts
