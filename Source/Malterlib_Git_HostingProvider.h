@@ -1026,6 +1026,7 @@ namespace NMib::NGit
 		// such as git and command line clients, act as the same identity.
 		virtual NConcurrency::TCFuture<CAccessToken> f_GetAccessToken() = 0;
 
+		// Every provider implements every operation, as for the ones before, and fails an operation it doesn't support with an error.
 		virtual NConcurrency::TCFuture<CAccessToken> f_CreateAccessToken(CCreateAccessToken _Request) = 0;
 
 		virtual NConcurrency::TCFuture<NContainer::TCVector<CInstallationRepository>> f_ListInstallationRepositories() = 0;

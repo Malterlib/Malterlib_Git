@@ -4045,10 +4045,10 @@ namespace
 				DMibExpect(NullTokenResult.f_GetExceptionStr(), ==, "The GitHub login Token must be a string");
 
 				auto NumberLogin = fLoginDetails({}, KeyFile);
-				NumberLogin["App"]["InstallationID"] = 78901234;
+				NumberLogin["App"]["Repository"] = 78901234;
 				auto NumberResult = co_await Provider(&CGitHub::f_Login, fg_Move(NumberLogin)).f_Wrap();
 				DMibAssertFalse(bool(NumberResult));
-				DMibExpect(NumberResult.f_GetExceptionStr(), ==, "The GitHub App login InstallationID must be a string");
+				DMibExpect(NumberResult.f_GetExceptionStr(), ==, "The GitHub App login Repository must be a string");
 
 				auto StringExpiresLogin = fLoginDetails({}, KeyFile);
 				StringExpiresLogin["Token"] = "Token";
@@ -4079,6 +4079,71 @@ namespace
 
 				auto Result = co_await Provider(&CGitHub::f_Login, CEJsonSorted{"App"_= {"AppID"_= "123456", "Repository"_= "octo-org/octo-repo"}}).f_Wrap();
 				DMibExpect(Result.f_GetExceptionStr(), ==, "The GitHub App login has no PrivateKey or PrivateKeyFile");
+
+				co_return {};
+			};
+
+			DMibTestCategory("IntegerIDs") -> TCFuture<void>
+			{
+				{
+					DMibTestPath("KeyFile");
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"]["AppID"] = 123456;
+					LoginDetails["App"]["InstallationID"] = 78901234;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpectTrue(bool(Result));
+				}
+
+				{
+					DMibTestPath("Repository beside InstallationID");
+
+					auto Result = co_await Provider(&CGitHub::f_Login, CEJsonSorted{"App"_= {"AppID"_= 123456, "InstallationID"_= 654321, "Repository"_= "octo-repo"}}).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, "The GitHub App login has no PrivateKey or PrivateKeyFile");
+				}
+
+				co_return {};
+			};
+
+			DMibTestCategory("MistypedSelector") -> TCFuture<void>
+			{
+				for (CStr Name : {"Repository", "Owner"})
+				{
+					DMibTestPath(Name);
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"][Name] = 654321;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, CStr("The GitHub App login {} must be a string"_f << Name));
+				}
+
+				{
+					DMibTestPath("InstallationID");
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"]["InstallationID"] = true;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, "The GitHub App login InstallationID must be a string or an integer");
+				}
+
+				co_return {};
+			};
+
+			DMibTestCategory("NullFields") -> TCFuture<void>
+			{
+				for (CStr Name : {"Repository", "Owner", "PrivateKey"})
+				{
+					DMibTestPath(Name);
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"][Name] = nullptr;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, CStr("The GitHub App login {} must be a string"_f << Name));
+				}
 
 				co_return {};
 			};
