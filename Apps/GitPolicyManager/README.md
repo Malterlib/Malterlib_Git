@@ -11,6 +11,29 @@ The policy manager reads `GitPolicyManagerConfig.json` in its directory:
 {
 	"Pretend": false,
 	"WarnWithoutPolicies": true,
+	"PolicyFragments":
+	{
+		"Teams":
+		{
+			"Permissions": {"Teams": {"coders": "write"}, "RemoveOther": true}
+		},
+		"Linear history":
+		{
+			"GenericRules":
+			{
+				"Linear history":
+				{
+					"Target": "Branch",
+					"IncludeRefNames": ["~ALL"],
+					"ExcludeRefNames": [],
+					"BypassActors": [],
+					"Rules": [{"Type": "LinearHistory"}],
+					"Enforcement": "Active"
+				}
+			},
+			"RemoveOther": {"BranchProtection": true}
+		}
+	},
 	"Configs":
 	[
 		{
@@ -31,20 +54,7 @@ The policy manager reads `GitPolicyManagerConfig.json` in its directory:
 					"Name": "Public",
 					"IncludeRepositoryType": "Public",
 					"ExcludeRepositoryWildcards": ["*_rLFS"],
-					"Permissions": {"Teams": {"coders": "write"}, "RemoveOther": true},
-					"GenericRules":
-					{
-						"Linear history":
-						{
-							"Target": "Branch",
-							"IncludeRefNames": ["~ALL"],
-							"ExcludeRefNames": [],
-							"BypassActors": [],
-							"Rules": [{"Type": "LinearHistory"}],
-							"Enforcement": "Active"
-						}
-					},
-					"RemoveOther": {"BranchProtection": true}
+					"Fragments": ["Teams", "Linear history"]
 				}
 			]
 		}
@@ -54,15 +64,38 @@ The policy manager reads `GitPolicyManagerConfig.json` in its directory:
 
 - `Pretend` reports what applying the policies would change without changing anything.
 - `WarnWithoutPolicies` warns about the repositories of the organizations that no policy matches.
-- Each policy applies to the repositories its filters match, and a repository gets the first policy that matches it:
+- Each policy has a `Name`, which errors and the audit log use, and applies to the repositories its filters match. A
+  repository gets the first policy that matches it:
   `IncludeRepository`, `ExcludeRepository`, `IncludeRepositoryWildcards`, `ExcludeRepositoryWildcards`, the same four for
   `DefaultBranch`, and `IncludeRepositoryType` (`Private` or `Public`).
 - A policy has the sections of `CRepositoryPolicy` in `Malterlib/Core/Build/Shared_RepositoryPolicy.MSettings`:
-  `RepositorySettings`, `Permissions`, `BranchProtection`, `GenericRules`, `ActionsSettings` and `RemoveOther`.
+  `RepositorySettings`, `Permissions`, `BranchProtection`, `GenericRules`, `ActionsSettings` and `RemoveOther`, and the
+  `Fragments` it is made of.
+
+### Policy fragments
+
+`PolicyFragments` names parts of policies that several policies share. A fragment has the sections of a policy and no filters,
+and `Fragments` in a policy or fragment lists the fragments it is made of:
+
+- The fragments merge in the order listed, and then the sections of the policy or fragment itself, so a later layer wins. A
+  fragment's own `Fragments` merge before its sections.
+- Sections merge by entry: a ruleset of `GenericRules`, a pattern of `BranchProtection`, a field of `RepositorySettings`,
+  `ActionsSettings` and `RemoveOther`, and `RemoveOther` and each team and user of `Permissions`. A later layer replaces an
+  entry whole: to change the bypass actors of a ruleset, list the whole ruleset again.
+- A `null` entry removes what an earlier layer set for it, as in `"GenericRules": {"Linear history": null}`. Below the
+  entries `null` is an ordinary value, as in `CustomProperties`, where it unsets a property.
+- `RemoveOther` applies to the merged policy, so it keeps what any of its layers lists.
+
+### Checking the config
+
+Each run reads the whole config, and logs in to every provider, before it changes anything. A key that a config, login,
+policy or fragment can't have, a value of the wrong type, an unknown fragment or a fragment that includes itself fails the run
+with an error that says where it is. Keys at the top level of the file aren't checked, since the distributed app keeps its
+own settings there.
 
 ### Authentication
 
-`Authentication` logs in to the provider in one of two ways:
+`Authentication`, which every config needs, logs in to the provider in one of two ways:
 
 - `{"Token": "<token>"}`: a token GitHub issued to a user.
 - `{"App": {...}}`: a GitHub App installation, which creates installation tokens as it needs them.

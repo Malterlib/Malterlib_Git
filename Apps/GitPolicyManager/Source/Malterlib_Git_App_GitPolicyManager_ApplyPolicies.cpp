@@ -15,7 +15,7 @@ namespace NMib::NGit::NGitPolicyManager
 	{
 		struct CNameFilter
 		{
-			CNameFilter(CEJsonSorted const &_Config, CStr const &_ConfigName);
+			CNameFilter(CEJsonSorted const &_Filters, CStr const &_IncludeKey, CStr const &_ExcludeKey, CStr const &_IncludeWildcardsKey, CStr const &_ExcludeWildcardsKey);
 
 			bool f_IsActive() const;
 			bool f_Matches(CStr const &_Name) const;
@@ -26,18 +26,38 @@ namespace NMib::NGit::NGitPolicyManager
 			TCVector<CStr> m_IncludeWildcards;
 		};
 
-		CNameFilter::CNameFilter(CEJsonSorted const &_Config, CStr const &_ConfigName)
+		struct CPolicy
 		{
-			if (auto pValue = _Config.f_GetMember("Exclude{}"_f << _ConfigName))
+			bool f_Matches(CGitHostingProvider::CRepository const &_Repository) const;
+
+			CStr m_Name;
+			CNameFilter m_RepositoryFilter;
+			CNameFilter m_DefaultBranchFilter;
+			TCOptional<bool> m_IsPrivate; // Matches only repositories of this visibility when set
+			CEJsonSorted m_Policy;        // The sections of the policy merged with its fragments
+		};
+
+		struct CConfig
+		{
+			CStr m_Provider;
+			CEJsonSorted m_Authentication;
+			TCVector<CStr> m_Organizations;
+			TCVector<CPolicy> m_Policies;
+			TCActor<CGitHostingProvider> m_HostingProvider;
+		};
+
+		CNameFilter::CNameFilter(CEJsonSorted const &_Filters, CStr const &_IncludeKey, CStr const &_ExcludeKey, CStr const &_IncludeWildcardsKey, CStr const &_ExcludeWildcardsKey)
+		{
+			if (auto pValue = _Filters.f_GetMember(_ExcludeKey))
 				m_Exclude = pValue->f_StringArray();
 
-			if (auto pValue = _Config.f_GetMember("Include{}"_f << _ConfigName))
+			if (auto pValue = _Filters.f_GetMember(_IncludeKey))
 				m_Include = pValue->f_StringArray();
 
-			if (auto pValue = _Config.f_GetMember("Exclude{}Wildcards"_f << _ConfigName))
+			if (auto pValue = _Filters.f_GetMember(_ExcludeWildcardsKey))
 				m_ExcludeWildcards = pValue->f_StringArray();
 
-			if (auto pValue = _Config.f_GetMember("Include{}Wildcards"_f << _ConfigName))
+			if (auto pValue = _Filters.f_GetMember(_IncludeWildcardsKey))
 				m_IncludeWildcards = pValue->f_StringArray();
 		}
 
@@ -64,53 +84,109 @@ namespace NMib::NGit::NGitPolicyManager
 			return true;
 		}
 
-		TCVector<CGitHostingProvider::CRepository> fg_FilterRepositories(TCVector<CGitHostingProvider::CRepository> const &_Array, CEJsonSorted const &_Policy)
+		bool CPolicy::f_Matches(CGitHostingProvider::CRepository const &_Repository) const
 		{
-			CNameFilter RepositoryNameFilter(_Policy, "Repository");
-			CNameFilter DefaultBranchFilter(_Policy, "DefaultBranch");
+			if (!_Repository.m_Name)
+				return false;
 
-			TCOptional<bool> FilterPrivate;
-			if (auto pValue = _Policy.f_GetMember("IncludeRepositoryType"))
+			if (m_IsPrivate && (!_Repository.m_IsPrivate || *_Repository.m_IsPrivate != *m_IsPrivate))
+				return false;
+
+			if (!m_RepositoryFilter.f_Matches(*_Repository.m_Name))
+				return false;
+
+			if (!_Repository.m_DefaultBranch)
+				return !m_DefaultBranchFilter.f_IsActive();
+
+			return m_DefaultBranchFilter.f_Matches(*_Repository.m_DefaultBranch);
+		}
+
+		bool fg_BoolSetting(CEJsonSortedYaml const &_Config, CStr const &_Name, bool _bDefault)
+		{
+			auto *pValue = _Config.f_GetMember(_Name);
+			if (!pValue)
+				return _bDefault;
+
+			if (!pValue->f_IsBoolean())
+				DMibError("{} must be true or false"_f << _Name);
+
+			return pValue->f_Boolean();
+		}
+
+		void fg_CheckKeys(CEJsonSorted const &_Object, TCSet<CStr> const &_Keys, CStr const &_Where)
+		{
+			if (!_Object.f_IsObject())
+				DMibError("{} must be an object"_f << _Where);
+
+			for (auto &Member : _Object.f_Object())
 			{
-				if (pValue->f_String() == "Private")
-					FilterPrivate = true;
+				if (!_Keys.f_FindEqual(Member.f_Name()))
+					DMibError("Unrecognized key '{}' in {}"_f << Member.f_Name() << _Where);
+			}
+		}
+
+		/// The keys of a policy that select its repositories. Its other keys are the policy itself.
+		TCSet<CStr> fg_PolicyFilterKeys()
+		{
+			return
+				{
+					"Name"
+					, "IncludeRepository"
+					, "ExcludeRepository"
+					, "IncludeRepositoryWildcards"
+					, "ExcludeRepositoryWildcards"
+					, "IncludeDefaultBranch"
+					, "ExcludeDefaultBranch"
+					, "IncludeDefaultBranchWildcards"
+					, "ExcludeDefaultBranchWildcards"
+					, "IncludeRepositoryType"
+				}
+			;
+		}
+
+		CPolicy fg_ParsePolicy(CEJsonSorted const &_PolicyJson, CEJsonSorted const &_Fragments)
+		{
+			if (!_PolicyJson.f_IsObject())
+				DMibError("A policy must be an object");
+
+			auto FilterKeys = fg_PolicyFilterKeys();
+
+			CEJsonSorted Filters(EJsonType_Object);
+			CEJsonSorted Sections(EJsonType_Object);
+			for (auto &Member : _PolicyJson.f_Object())
+			{
+				if (FilterKeys.f_FindEqual(Member.f_Name()))
+					Filters[Member.f_Name()] = Member.f_Value();
+				else
+					Sections[Member.f_Name()] = Member.f_Value();
+			}
+
+			auto *pName = Filters.f_GetMember("Name");
+			if (!pName || !pName->f_IsString() || pName->f_String().f_IsEmpty())
+				DMibError("A policy needs a Name");
+
+			TCOptional<bool> IsPrivate;
+			if (auto pValue = Filters.f_GetMember("IncludeRepositoryType"))
+			{
+				if (!pValue->f_IsString())
+					DMibError("IncludeRepositoryType must be Private or Public");
+				else if (pValue->f_String() == "Private")
+					IsPrivate = true;
 				else if (pValue->f_String() == "Public")
-					FilterPrivate = false;
+					IsPrivate = false;
 				else
 					DMibError("Unknown repository type: {}"_f << pValue->f_String());
 			}
 
-			TCVector<CGitHostingProvider::CRepository> Filtered;
-
-			for (auto &Value : _Array)
-			{
-				if (!Value.m_Name)
-					continue;
-
-				if (FilterPrivate)
+			return CPolicy
 				{
-					if (!Value.m_IsPrivate)
-						continue;
-
-					if (*Value.m_IsPrivate != *FilterPrivate)
-						continue;
+					.m_Name = pName->f_String()
+					, .m_RepositoryFilter = CNameFilter(Filters, "IncludeRepository", "ExcludeRepository", "IncludeRepositoryWildcards", "ExcludeRepositoryWildcards")
+					, .m_DefaultBranchFilter = CNameFilter(Filters, "IncludeDefaultBranch", "ExcludeDefaultBranch", "IncludeDefaultBranchWildcards", "ExcludeDefaultBranchWildcards")
+					, .m_IsPrivate = IsPrivate
+					, .m_Policy = fg_ResolveRepositoryPolicy(_Fragments, Sections)
 				}
-
-				if (!RepositoryNameFilter.f_Matches(*Value.m_Name))
-					continue;
-
-				if (!Value.m_DefaultBranch)
-				{
-					if (DefaultBranchFilter.f_IsActive())
-						continue;
-				}
-				else if (!DefaultBranchFilter.f_Matches(*Value.m_DefaultBranch))
-					continue;
-
-				Filtered.f_Insert(Value);
-			}
-
-			return Filtered;
+			;
 		}
 	}
 
@@ -122,6 +198,8 @@ namespace NMib::NGit::NGitPolicyManager
 			return "";
 	}
 
+	/// Reads and checks every config and policy, and logs in to every provider, before it applies any policy, so a config with an error
+	/// changes nothing.
 	auto CGitPolicyManagerActor::fp_ApplyPolicies() -> TCFuture<CApplyPoliciesResult>
 	{
 		co_await ECoroutineFlag_CaptureExceptions;
@@ -130,14 +208,122 @@ namespace NMib::NGit::NGitPolicyManager
 
 		auto Providers = CGitHostingProvider::fs_EnumHostingProviders();
 
-		auto const &ConfigJson = mp_State.m_ConfigDatabase.m_Data;
+		auto const &AppConfig = mp_State.m_ConfigDatabase.m_Data;
 
-		mp_bPretend = ConfigJson.f_GetMemberValue("Pretend", false).f_Boolean();
-		bool bWarnWithoutPolicies = ConfigJson.f_GetMemberValue("WarnWithoutPolicies", true).f_Boolean();
+		bool bWarnWithoutPolicies = true;
+		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Invalid config");
+			if (AppConfig.f_IsValid() && !AppConfig.f_IsObject()) // A missing file is invalid
+				DMibError("The config must be an object");
 
-		auto pConfigs = ConfigJson.f_GetMember("Configs");
+			mp_bPretend = fg_BoolSetting(AppConfig, "Pretend", false);
+			bWarnWithoutPolicies = fg_BoolSetting(AppConfig, "WarnWithoutPolicies", true);
+		}
+
+		// Copies: the config can be reloaded while the hosting providers are awaited
+		CEJsonSorted Fragments(EJsonType_Object);
+		if (auto pFragments = AppConfig.f_GetMember("PolicyFragments"))
+			Fragments = CEJsonSorted::fs_FromCompatible(*pFragments);
+
+		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Invalid PolicyFragments");
+			fg_ValidateRepositoryPolicyFragments(Fragments);
+		}
+
+		auto pConfigs = AppConfig.f_GetMember("Configs");
 		if (!pConfigs)
 			co_return {};
+
+		auto ConfigsJson = CEJsonSorted::fs_FromCompatible(*pConfigs);
+
+		TCVector<CConfig> Configs;
+
+		{
+			auto CaptureScope = co_await (g_CaptureExceptions % "Invalid Configs");
+			if (!ConfigsJson.f_IsArray())
+				DMibError("Configs must be an array");
+		}
+
+		for (auto &ConfigJson : ConfigsJson.f_Array())
+		{
+			CStr Where = "Configs[{}]"_f << Configs.f_GetLen();
+			auto &Config = Configs.f_Insert();
+			CEJsonSorted const *pPolicies = nullptr;
+
+			{
+				auto CaptureScope = co_await (g_CaptureExceptions % ("Invalid {}"_f << Where));
+
+				fg_CheckKeys(ConfigJson, {"Provider", "Authentication", "Organizations", "Policies"}, "the config");
+
+				if (auto pProvider = ConfigJson.f_GetMember("Provider"))
+				{
+					if (!pProvider->f_IsString())
+						DMibError("Provider must be a string");
+
+					Config.m_Provider = pProvider->f_String();
+				}
+
+				if (!Providers.f_FindEqual(Config.m_Provider))
+					DMibError("Could not find '{}' hosting provider"_f << Config.m_Provider);
+
+				// Without a login, listing an organization's public repositories works but applying policies doesn't
+				auto pAuthentication = ConfigJson.f_GetMember("Authentication");
+				if (!pAuthentication || !pAuthentication->f_IsObject() || pAuthentication->f_Object().f_IsEmpty())
+					DMibError("The config needs Authentication");
+
+				Config.m_Authentication = *pAuthentication;
+
+				auto pOrganizations = ConfigJson.f_GetMember("Organizations");
+				if (!pOrganizations || !pOrganizations->f_IsStringArray())
+					DMibError("The config needs Organizations, an array of organization names");
+
+				Config.m_Organizations = pOrganizations->f_StringArray();
+
+				pPolicies = ConfigJson.f_GetMember("Policies");
+				if (pPolicies && !pPolicies->f_IsArray())
+					DMibError("Policies must be an array");
+			}
+
+			if (!pPolicies)
+				continue;
+
+			for (auto &PolicyJson : pPolicies->f_Array())
+			{
+				CStr PolicyWhere = "{}.Policies[{}]"_f << Where << Config.m_Policies.f_GetLen();
+				if (auto pName = PolicyJson.f_IsObject() ? PolicyJson.f_GetMember("Name") : nullptr; pName && pName->f_IsString())
+					PolicyWhere = CStr("policy '{}' ({})"_f << pName->f_String() << PolicyWhere);
+
+				auto CaptureScope = co_await (g_CaptureExceptions % ("Invalid {}"_f << PolicyWhere));
+				Config.m_Policies.f_Insert(fg_ParsePolicy(PolicyJson, Fragments));
+			}
+		}
+
+		for (auto &Config : Configs)
+		{
+			Config.m_HostingProvider = CGitHostingProvider::fs_CreateHostingProvider(*Providers.f_FindEqual(Config.m_Provider));
+
+			// Resolve relative key paths from GitPolicyManager's root directory, regardless of the process working directory.
+			if (auto *pApp = Config.m_Authentication.f_IsObject() ? Config.m_Authentication.f_GetMember("App", EEJsonType_Object) : nullptr)
+			{
+				if (auto *pPrivateKeyFile = pApp->f_GetMember("PrivateKeyFile", EEJsonType_String))
+					*pPrivateKeyFile = CFile::fs_GetExpandedPath(pPrivateKeyFile->f_String(), mp_State.m_RootDirectory);
+			}
+
+			co_await
+				(
+					Config.m_HostingProvider(&CGitHostingProvider::f_Login, fg_Move(Config.m_Authentication))
+					% ("Could not log in to {} for {}"_f << Config.m_Provider << CStr::fs_Join(Config.m_Organizations, ", "))
+				)
+			;
+
+			// Listing is where the provider first checks the login. Each config lists again when it applies, after earlier configs' changes.
+			co_await
+				(
+					Config.m_HostingProvider(&CGitHostingProvider::f_GetRepositories, Config.m_Organizations, false)
+					% ("Could not list the repositories of {} for {}"_f << Config.m_Provider << CStr::fs_Join(Config.m_Organizations, ", "))
+				)
+			;
+		}
 
 		CApplyPoliciesResult Result;
 
@@ -145,44 +331,24 @@ namespace NMib::NGit::NGitPolicyManager
 		TCSet<CStr> AllMatchedRepositories;
 		TCMap<CStr, TCSet<CStr>> PartlyAppliedRepositories; // Count each repository once per provider, even if several configs match it.
 
-		// A copy: the config can be reloaded while the hosting providers are awaited
-		auto Configs = pConfigs->f_Array();
 		for (auto &Config : Configs)
 		{
-			auto &Provider = Config["Provider"].f_String();
-
-			auto *pProvider = Providers.f_FindEqual(Provider);
-			if (!pProvider)
-				co_return DMibErrorInstance("Could not find '{}' hosting provider"_f << Provider);
-
-			auto HostingProvider = CGitHostingProvider::fs_CreateHostingProvider(*pProvider);
-
-			auto Authentication = CEJsonSorted::fs_FromCompatible(Config["Authentication"]);
-
-			// Resolve relative key paths from GitPolicyManager's root directory, regardless of the process working directory.
-			if (auto *pApp = Authentication.f_GetMember("App", EEJsonType_Object))
-			{
-				if (auto *pPrivateKeyFile = pApp->f_GetMember("PrivateKeyFile", EEJsonType_String))
-					*pPrivateKeyFile = CFile::fs_GetExpandedPath(pPrivateKeyFile->f_String(), mp_State.m_RootDirectory);
-			}
-
-			co_await HostingProvider(&CGitHostingProvider::f_Login, fg_Move(Authentication));
-
-			auto Repositories = co_await HostingProvider(&CGitHostingProvider::f_GetRepositories, Config["Organizations"].f_StringArray(), false);
+			auto Repositories = co_await Config.m_HostingProvider(&CGitHostingProvider::f_GetRepositories, Config.m_Organizations, false);
 
 			TCSet<CStr> MatchedRepositories;
 
-			for (auto &PolicyYaml : Config["Policies"].f_Array())
+			for (auto &Policy : Config.m_Policies)
 			{
-				auto Policy = CEJsonSorted::fs_FromCompatible(PolicyYaml);
-				auto &PolicyName = Policy["Name"].f_String();
-				for (auto &Repository : fg_FilterRepositories(Repositories, Policy))
+				for (auto &Repository : Repositories)
 				{
+					if (!Policy.f_Matches(Repository))
+						continue;
+
 					if (!MatchedRepositories(*Repository.m_Name).f_WasCreated())
 						continue;
 
-					if (!co_await fp_ApplyPolicies_Repository(Policy, *Repository.m_Name, HostingProvider, PolicyName))
-						PartlyAppliedRepositories[Provider][*Repository.m_Name];
+					if (!co_await fp_ApplyPolicies_Repository(Policy.m_Policy, *Repository.m_Name, Config.m_HostingProvider, Policy.m_Name))
+						PartlyAppliedRepositories[Config.m_Provider][*Repository.m_Name];
 				}
 			}
 
@@ -199,7 +365,7 @@ namespace NMib::NGit::NGitPolicyManager
 			CStr WithoutPolicy;
 			for (auto &Repository : AllRepositories)
 			{
-				if (AllMatchedRepositories.f_FindEqual(*Repository.m_Name))
+				if (!Repository.m_Name || AllMatchedRepositories.f_FindEqual(*Repository.m_Name))
 					continue;
 
 				if (!WarnedRepositories(*Repository.m_Name).f_WasCreated())
