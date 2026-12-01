@@ -9,6 +9,20 @@
 
 namespace NMib::NGit
 {
+	namespace
+	{
+		TCOptional<CStr> fg_UnrecognizedKey(CEJsonSorted const &_Object, TCSet<CStr> const &_Keys)
+		{
+			for (auto &Member : _Object.f_Object())
+			{
+				if (!_Keys.f_FindEqual(Member.f_Name()))
+					return Member.f_Name();
+			}
+
+			return {};
+		}
+	}
+
 	/// _LoginDetails is {"Token": "..."} for a token GitHub issued to a user, or a GitHub App installation:
 	/// {"App": {"AppID": "...", "PrivateKey": "<PEM>", "InstallationID": "..."}}, with "Repository": "owner/name" in place of
 	/// "InstallationID" to look up the installation. Use "PrivateKeyFile" in place of "PrivateKey" to read the PEM from disk.
@@ -40,11 +54,41 @@ namespace NMib::NGit
 	auto CGitHostingProvider_GitHub::fp_PrepareLogin(CEJsonSorted _LoginDetails) -> TCFuture<CPreparedLogin>
 	{
 		CPreparedLogin Login;
-		Login.m_Token = _LoginDetails.f_GetMemberValue("Token", "").f_String();
+		if (!_LoginDetails.f_IsValid() || _LoginDetails.f_IsNull())
+			co_return fg_Move(Login);
 
-		auto *pApp = _LoginDetails.f_GetMember("App", EEJsonType_Object);
+		if (!_LoginDetails.f_IsObject())
+			co_return DMibErrorInstance("The GitHub login details must be an object");
+
+		if (auto UnrecognizedKey = fg_UnrecognizedKey(_LoginDetails, {"Token", "TokenExpires", "App"}))
+			co_return DMibErrorInstance("Unrecognized key '{}' in the GitHub login details"_f << *UnrecognizedKey);
+
+		if (auto *pToken = _LoginDetails.f_GetMember("Token"))
+		{
+			if (!pToken->f_IsString())
+				co_return DMibErrorInstance("The GitHub login Token must be a string");
+
+			Login.m_Token = pToken->f_String();
+		}
+
+		if (auto *pExpires = _LoginDetails.f_GetMember("TokenExpires"); pExpires && !pExpires->f_IsDate())
+			co_return DMibErrorInstance("The GitHub login TokenExpires must be a date");
+
+		auto *pApp = _LoginDetails.f_GetMember("App");
 		if (!pApp)
 			co_return fg_Move(Login);
+
+		if (!pApp->f_IsObject())
+			co_return DMibErrorInstance("The GitHub App login must be an object");
+
+		if (auto UnrecognizedKey = fg_UnrecognizedKey(*pApp, {"AppID", "InstallationID", "Repository", "PrivateKey", "PrivateKeyFile"}))
+			co_return DMibErrorInstance("Unrecognized key '{}' in the GitHub App login"_f << *UnrecognizedKey);
+
+		for (auto &Member : pApp->f_Object())
+		{
+			if (!Member.f_Value().f_IsString())
+				co_return DMibErrorInstance("The GitHub App login {} must be a string"_f << Member.f_Name());
+		}
 
 		CAppLogin AppLogin;
 		AppLogin.m_AppID = pApp->f_GetMemberValue("AppID", "").f_String();

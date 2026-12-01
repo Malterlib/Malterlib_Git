@@ -3627,6 +3627,42 @@ namespace
 				co_return {};
 			};
 
+			DMibTestCategory("UnrecognizedKey") -> TCFuture<void>
+			{
+				auto AppLogin = fLoginDetails({}, KeyFile);
+				AppLogin["App"]["InstallationId"] = "78901234";
+				auto AppResult = co_await Provider(&CGitHub::f_Login, fg_Move(AppLogin)).f_Wrap();
+				DMibAssertFalse(bool(AppResult));
+				DMibExpect(AppResult.f_GetExceptionStr(), ==, "Unrecognized key 'InstallationId' in the GitHub App login");
+
+				CEJsonSorted TokenLogin;
+				TokenLogin["Tokens"] = "Token";
+				auto TokenResult = co_await Provider(&CGitHub::f_Login, fg_Move(TokenLogin)).f_Wrap();
+				DMibAssertFalse(bool(TokenResult));
+				DMibExpect(TokenResult.f_GetExceptionStr(), ==, "Unrecognized key 'Tokens' in the GitHub login details");
+
+				CEJsonSorted NullTokenLogin;
+				NullTokenLogin["Token"] = nullptr;
+				auto NullTokenResult = co_await Provider(&CGitHub::f_Login, fg_Move(NullTokenLogin)).f_Wrap();
+				DMibAssertFalse(bool(NullTokenResult));
+				DMibExpect(NullTokenResult.f_GetExceptionStr(), ==, "The GitHub login Token must be a string");
+
+				auto NumberLogin = fLoginDetails({}, KeyFile);
+				NumberLogin["App"]["InstallationID"] = 78901234;
+				auto NumberResult = co_await Provider(&CGitHub::f_Login, fg_Move(NumberLogin)).f_Wrap();
+				DMibAssertFalse(bool(NumberResult));
+				DMibExpect(NumberResult.f_GetExceptionStr(), ==, "The GitHub App login InstallationID must be a string");
+
+				auto StringExpiresLogin = fLoginDetails({}, KeyFile);
+				StringExpiresLogin["Token"] = "Token";
+				StringExpiresLogin["TokenExpires"] = "2026-12-02T12:00:00Z";
+				auto StringExpiresResult = co_await Provider(&CGitHub::f_Login, fg_Move(StringExpiresLogin)).f_Wrap();
+				DMibAssertFalse(bool(StringExpiresResult));
+				DMibExpect(StringExpiresResult.f_GetExceptionStr(), ==, "The GitHub login TokenExpires must be a date");
+
+				co_return {};
+			};
+
 			co_return {};
 		};
 	}
