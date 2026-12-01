@@ -99,9 +99,10 @@ own settings there.
 
 - `{"Token": "<token>"}`: a token GitHub issued to a user.
 - `{"App": {...}}`: a GitHub App installation, which creates installation tokens as it needs them.
-  - `AppID`: the ID of the App.
+  - `AppID`: the ID of the App. It and `InstallationID` can be written as strings or as numbers.
   - `InstallationID`: the installation of the App in the organization, or `Repository` (`owner/name`) to look up the
-    installation from a repository it is installed on.
+    installation from a repository it is installed on, or `Owner` to look up the installation of an organization by its
+    login. When several are given, `InstallationID` takes precedence over `Repository`, and `Repository` over `Owner`.
   - `PrivateKeyFile`: the path of the App's private key, the PEM file GitHub lets you download. A relative path is relative to
     the directory of the config file. Keep the file readable only by the user the policy manager runs as.
   - `PrivateKey`: the PEM text of the key, in place of `PrivateKeyFile`. Giving both is an error.

@@ -196,6 +196,7 @@ namespace NMib::NGit
 		else
 			co_return DMibErrorInstance("The GitHub App login has no InstallationID, Repository or Owner to find the installation from");
 
+		// The lookup doesn't follow redirects, so a renamed repository must be configured with its current owner and name.
 		auto Installation = co_await fp_AppApi(CHttpClientActor::EMethod_GET, Path, "Failed to find the GitHub App installation for {}"_f << Target, 200);
 
 		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
@@ -222,8 +223,16 @@ namespace NMib::NGit
 		}
 		else
 		{
-			mp_AppLogin->m_InstallationID = InstallationID;
-			mp_AppLogin->m_InstallationTargetType = fsp_GetJsonString(Installation, "target_type");
+			// The login keeps the first installation a lookup finds, also when lookups overlap a reinstall or a move of the name to another
+			// account, since a call checks the owner of the cached installation and reads the cached ID again to create its token. After the
+			// App is reinstalled on the same account, a new login finds the new installation.
+			if (mp_AppLogin->m_InstallationID.f_IsEmpty())
+			{
+				mp_AppLogin->m_InstallationID = InstallationID;
+				mp_AppLogin->m_InstallationTargetType = fsp_GetJsonString(Installation, "target_type");
+			}
+
+			co_return mp_AppLogin->m_InstallationID;
 		}
 
 		co_return InstallationID;
@@ -327,7 +336,12 @@ namespace NMib::NGit
 		if (!mp_AppLogin->m_InstallationID && !mp_AppLogin->m_Repository && !mp_AppLogin->m_Owner)
 			co_return {};
 
+		uint64 LoginGeneration = mp_LoginGeneration;
 		CStr InstallationID = co_await fp_InstallationID({}, {});
+
+		// The installation lookup reads the current login, so it must not run for a login that replaced this one.
+		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
+			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
 
 		auto LoginInstallation = co_await fp_LookUpLoginInstallation();
 
@@ -386,6 +400,10 @@ namespace NMib::NGit
 
 		CStr InstallationID = co_await fp_InstallationID({}, {});
 
+		// The token request signs with the current login, which must be the login the installation was looked up for.
+		if (fLoginChanged())
+			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
+
 		auto Token = co_await fp_AppApi(CHttpClientActor::EMethod_POST, "app/installations/{}/access_tokens"_f << InstallationID, "Failed to create a GitHub App installation token", 201);
 
 		CStr NewToken = fsp_GetJsonString(Token, "token");
@@ -438,12 +456,22 @@ namespace NMib::NGit
 
 		uint64 LoginGeneration = mp_LoginGeneration;
 
+		// The installation lookups and the token request read the current login, so none of them may run for a login that replaced this one.
+		auto OnResume = co_await fg_OnResume
+			(
+				[&]() -> CExceptionPointer
+				{
+					if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
+						return DMibErrorInstance("The GitHub login changed while a restricted GitHub App installation token was being created");
+
+					return {};
+				}
+			)
+		;
+
 		CStr InstallationID = co_await fp_InstallationID({}, {});
 
 		co_await fp_CheckLoginInstallationScope(!_Request.m_Permissions.f_IsEmpty() || !_Request.m_Repositories.f_IsEmpty());
-
-		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
-			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
 
 		auto Token = co_await fp_AppApi
 			(
@@ -454,9 +482,6 @@ namespace NMib::NGit
 				, fs_RestrictedAccessTokenJson(_Request)
 			)
 		;
-
-		if (mp_LoginGeneration != LoginGeneration)
-			co_return DMibErrorInstance("The GitHub login changed while a restricted GitHub App installation token was being created");
 
 		CAccessToken AccessToken;
 		AccessToken.m_Token = fsp_GetJsonString(Token, "token");
@@ -484,6 +509,7 @@ namespace NMib::NGit
 	/// repository's owner or, with an empty repository list, the organization.
 	/// For a login-selected installation, a supplied owner must match the current account login. Leave the owner empty when GitHub
 	/// returns no account login. Requests for the login's enterprise installation require an unrestricted token.
+	/// Each call sends its request at once, so callers that create many tokens bound how many they request at the same time.
 	auto CGitHostingProvider_GitHub::f_CreateAccessToken(CCreateAccessToken _Request) -> TCFuture<CAccessToken>
 	{
 		if (!mp_AppLogin)
@@ -494,6 +520,20 @@ namespace NMib::NGit
 			co_return fg_Move(pError);
 
 		uint64 LoginGeneration = mp_LoginGeneration;
+
+		// The installation lookups and the token request read the current login, so none of them may run for a login that replaced this one.
+		// The installation ID and the JWT must come from the same login, and the App credentials can be replaced while GitHub issues the token.
+		auto OnResume = co_await fg_OnResume
+			(
+				[&]() -> CExceptionPointer
+				{
+					if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
+						return DMibErrorInstance("The GitHub login changed while a GitHub App installation token was being created");
+
+					return {};
+				}
+			)
+		;
 
 		if (_Request.m_Owner)
 		{
@@ -506,10 +546,6 @@ namespace NMib::NGit
 		CStr InstallationID = co_await fp_InstallationID(_Request.m_Owner, FirstRepository);
 
 		co_await fp_CheckLoginInstallationScope(!_Request.m_Repositories.f_IsEmpty() || _Request.m_Permissions.f_IsObject());
-
-		// The installation ID and the JWT must come from the same login.
-		if (mp_LoginGeneration != LoginGeneration || !mp_AppLogin)
-			co_return DMibErrorInstance("The GitHub login changed while the GitHub App installation was being looked up");
 
 		CJsonSorted Body(EJsonType_Object);
 		if (!_Request.m_Repositories.f_IsEmpty())
@@ -531,10 +567,6 @@ namespace NMib::NGit
 				, fg_Move(Body)
 			)
 		;
-
-		// The App credentials that authorized the request can be replaced while GitHub issues the installation token.
-		if (mp_LoginGeneration != LoginGeneration)
-			co_return DMibErrorInstance("The GitHub login changed while a GitHub App installation token was being created");
 
 		CAccessToken AccessToken;
 		AccessToken.m_Token = fsp_GetJsonString(Token, "token");
@@ -586,6 +618,7 @@ namespace NMib::NGit
 		if (Slug.f_IsEmpty())
 			co_return DMibErrorInstance("GitHub returned no slug for the authenticated GitHub App");
 
+		// The bot lookup authenticates with an installation token, as other REST calls do, so a login that selects no installation can't make it.
 		auto BotUser = co_await fp_RestApi("users/{}[bot]"_f << Slug, "Failed to get the GitHub user of the GitHub App {}"_f << Slug);
 
 		CUser User;
