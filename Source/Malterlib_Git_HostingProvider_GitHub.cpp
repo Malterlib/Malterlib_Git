@@ -25,9 +25,11 @@ namespace NMib::NGit
 
 	/// _LoginDetails is {"Token": "..."} for a token GitHub issued to a user, or a GitHub App installation:
 	/// {"App": {"AppID": "...", "PrivateKey": "<PEM>", "InstallationID": "..."}}. Supply "PrivateKeyFile" in place of "PrivateKey" to read the PEM from disk.
+	/// "AppID" and "InstallationID" can also be integers.
 	/// The App selects its installation by "InstallationID", then by "Repository" ("owner/name"), then by organization "Owner".
 	/// Token renewal requires one of those fields. To reuse an installation token, supply "Token" and the date "TokenExpires" beside
-	/// "App". The provider reuses the token while its remaining lifetime exceeds gc_AccessTokenRenewMargin seconds.
+	/// "App". The provider reuses the token while its remaining lifetime exceeds gc_AccessTokenRenewMargin seconds. The token must be an
+	/// unrestricted token of the installation, as the renewed ones are.
 	/// Only the most recent login attempt can change the credentials. If it fails, the provider is logged out.
 	TCFuture<void> CGitHostingProvider_GitHub::f_Login(CEJsonSorted _LoginDetails)
 	{
@@ -87,20 +89,29 @@ namespace NMib::NGit
 
 		for (auto &Member : pApp->f_Object())
 		{
-			if (!Member.f_Value().f_IsString())
+			// GitHub shows App and installation IDs as numbers, so an integer ID is taken as its decimal digits.
+			if (Member.f_Name() == "AppID" || Member.f_Name() == "InstallationID")
+			{
+				if (!Member.f_Value().f_IsString() && !Member.f_Value().f_IsInteger())
+					co_return DMibErrorInstance("The GitHub App login {} must be a string or an integer"_f << Member.f_Name());
+			}
+			else if (!Member.f_Value().f_IsString())
 				co_return DMibErrorInstance("The GitHub App login {} must be a string"_f << Member.f_Name());
 		}
 
 		CAppLogin AppLogin;
-		AppLogin.m_AppID = pApp->f_GetMemberValue("AppID", "").f_String();
-		AppLogin.m_InstallationID = pApp->f_GetMemberValue("InstallationID", "").f_String();
+		if (auto *pAppID = pApp->f_GetMember("AppID"))
+			AppLogin.m_AppID = pAppID->f_AsString();
+		if (auto *pInstallationID = pApp->f_GetMember("InstallationID"))
+			AppLogin.m_InstallationID = pInstallationID->f_AsString();
 		AppLogin.m_Repository = pApp->f_GetMemberValue("Repository", "").f_String();
 		AppLogin.m_Owner = pApp->f_GetMemberValue("Owner", "").f_String();
 
 		if (AppLogin.m_AppID.f_IsEmpty())
 			co_return DMibErrorInstance("The GitHub App login has no AppID");
 
-		// An explicit InstallationID takes precedence, so only a repository lookup requires a valid Repository value.
+		// An explicit InstallationID takes precedence, so only a repository lookup requires a valid Repository value. The check catches a
+		// missing owner or name. A value of another form, such as a URL, fails at the installation lookup with an error that names it.
 		if (AppLogin.m_Repository && AppLogin.m_InstallationID.f_IsEmpty())
 		{
 			auto iSlash = AppLogin.m_Repository.f_FindChar('/');

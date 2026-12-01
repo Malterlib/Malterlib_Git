@@ -235,7 +235,7 @@ namespace NMib::NGit
 
 		using FSendRequest = NFunction::TCFunctionMovable<TCFuture<CHttpClientActor::CResult> (CStr const &_Authorization)>;
 
-		TCFuture<CHttpClientActor::CResult> fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend);
+		virtual TCFuture<CHttpClientActor::CResult> fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend);
 		static TCOptional<fp64> fsp_RateLimitWaitSeconds(CHttpClientActor::CResult const &_Result, umint _iAttempt, ERequestApi _Api);
 		virtual auto fp_RestApi
 			(

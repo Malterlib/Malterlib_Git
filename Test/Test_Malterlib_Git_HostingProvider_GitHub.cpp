@@ -125,6 +125,69 @@ namespace NGitHubPolicyTests
 		co_return m_nSends;
 	}
 
+	/// Holds each request until f_Answer answers it by its place in the order the requests arrived, so a test chooses the order in which
+	/// overlapping requests are answered.
+	struct CQueuedRequestGitHub : public CGitHub
+	{
+		TCFuture<void> f_WaitForRequests(umint _nRequests);
+		TCFuture<void> f_Answer(umint _iRequest, CHttpClientActor::CResult _Result);
+
+		auto fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend)
+			-> TCFuture<CHttpClientActor::CResult> override
+		;
+
+		TCVector<TCOptional<TCPromise<CHttpClientActor::CResult>>> m_Answers;
+		TCOptional<TCPromise<void>> m_RequestsArrived;
+		umint m_nRequestsWaitedFor = 0;
+	};
+
+	auto CQueuedRequestGitHub::f_WaitForRequests(umint _nRequests) -> TCFuture<void>
+	{
+		if (m_Answers.f_GetLen() >= _nRequests)
+			co_return {};
+
+		TCPromiseFuturePair<void> Arrived;
+		m_RequestsArrived = fg_Move(Arrived.m_Promise);
+		m_nRequestsWaitedFor = _nRequests;
+		co_await fg_Move(Arrived.m_Future);
+		co_return {};
+	}
+
+	auto CQueuedRequestGitHub::f_Answer(umint _iRequest, CHttpClientActor::CResult _Result) -> TCFuture<void>
+	{
+		if (_iRequest >= m_Answers.f_GetLen() || !m_Answers[_iRequest])
+			co_return DMibErrorInstance("Request {} isn't waiting"_f << _iRequest);
+
+		auto Answer = fg_Move(*m_Answers[_iRequest]);
+		m_Answers[_iRequest].f_Clear();
+		Answer.f_SetResult(fg_Move(_Result));
+		co_return {};
+	}
+
+	auto CQueuedRequestGitHub::fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend)
+		-> TCFuture<CHttpClientActor::CResult>
+	{
+		TCPromiseFuturePair<CHttpClientActor::CResult> Answer;
+		m_Answers.f_Insert(fg_Move(Answer.m_Promise));
+
+		if (m_RequestsArrived && m_Answers.f_GetLen() >= m_nRequestsWaitedFor)
+		{
+			auto Arrived = fg_Move(*m_RequestsArrived);
+			m_RequestsArrived.f_Clear();
+			Arrived.f_SetResult();
+		}
+
+		co_return co_await fg_Move(Answer.m_Future);
+	}
+
+	CHttpClientActor::CResult fg_JsonAnswer(uint32 _StatusCode, CStr const &_Body)
+	{
+		CHttpClientActor::CResult Answer;
+		Answer.m_StatusCode = _StatusCode;
+		Answer.m_Body = _Body;
+		return Answer;
+	}
+
 	struct CMockGitHubState
 	{
 		TCVector<CStr> m_Rulesets;                                             // JSON responses from rulesets/{id}.
@@ -4016,6 +4079,41 @@ namespace
 				co_return {};
 			};
 
+			DMibTestCategory("LateInstallationLookup") -> TCFuture<void>
+			{
+				TCActor<CQueuedRequestGitHub> QueuedProvider = fg_Construct();
+				auto DestroyQueuedProvider = co_await fg_AsyncDestroy(QueuedProvider);
+
+				co_await QueuedProvider(&CGitHub::f_Login, CEJsonSorted{"App"_= {"AppID"_= "123456", "Owner"_= "octo-org", "PrivateKey"_= fg_RsaPrivateKeyPem(PrivateKey)}});
+
+				CProvider::CCreateAccessToken OwnerRequest;
+				OwnerRequest.m_Owner = "octo-org";
+				auto LateLookup = QueuedProvider(&CGitHub::f_CreateAccessToken, fg_Move(OwnerRequest)).f_Call();
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_WaitForRequests, umint(1));
+
+				auto EarlyLookup = QueuedProvider(&CGitHub::f_CreateAccessToken, CProvider::CCreateAccessToken{}).f_Call();
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_WaitForRequests, umint(2));
+
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_Answer, umint(1), fg_JsonAnswer(200, R"-----({"id": 2, "target_type": "Organization"})-----"));
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_WaitForRequests, umint(3));
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_Answer, umint(2), fg_JsonAnswer(201, R"-----({"token": "EarlyToken", "expires_at": "2030-01-01T00:00:00Z"})-----"));
+
+				auto EarlyToken = co_await fg_Move(EarlyLookup);
+				DMibExpect(EarlyToken.m_Token, ==, "EarlyToken");
+
+				// The installation the late lookup finds must not replace the one the login already keeps, which the late call then checks
+				// the owner of.
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_Answer, umint(0), fg_JsonAnswer(200, R"-----({"id": 1, "target_type": "Organization"})-----"));
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_WaitForRequests, umint(4));
+				co_await QueuedProvider(&CQueuedRequestGitHub::f_Answer, umint(3), fg_JsonAnswer(404, R"-----({"message": "Not Found"})-----"));
+
+				auto LateToken = co_await fg_Move(LateLookup).f_Wrap();
+				DMibAssertFalse(bool(LateToken));
+				DMibExpect(LateToken.f_GetExceptionStr(), ==, "Failed to get the GitHub App installation 2: GitHub App request failed with status 404 (): Not Found");
+
+				co_return {};
+			};
+
 			DMibTestCategory("NoKey") -> TCFuture<void>
 			{
 				auto Result = co_await Provider(&CGitHub::f_Login, fLoginDetails({}, {})).f_Wrap();
@@ -4045,10 +4143,10 @@ namespace
 				DMibExpect(NullTokenResult.f_GetExceptionStr(), ==, "The GitHub login Token must be a string");
 
 				auto NumberLogin = fLoginDetails({}, KeyFile);
-				NumberLogin["App"]["InstallationID"] = 78901234;
+				NumberLogin["App"]["Repository"] = 78901234;
 				auto NumberResult = co_await Provider(&CGitHub::f_Login, fg_Move(NumberLogin)).f_Wrap();
 				DMibAssertFalse(bool(NumberResult));
-				DMibExpect(NumberResult.f_GetExceptionStr(), ==, "The GitHub App login InstallationID must be a string");
+				DMibExpect(NumberResult.f_GetExceptionStr(), ==, "The GitHub App login Repository must be a string");
 
 				auto StringExpiresLogin = fLoginDetails({}, KeyFile);
 				StringExpiresLogin["Token"] = "Token";
@@ -4079,6 +4177,71 @@ namespace
 
 				auto Result = co_await Provider(&CGitHub::f_Login, CEJsonSorted{"App"_= {"AppID"_= "123456", "Repository"_= "octo-org/octo-repo"}}).f_Wrap();
 				DMibExpect(Result.f_GetExceptionStr(), ==, "The GitHub App login has no PrivateKey or PrivateKeyFile");
+
+				co_return {};
+			};
+
+			DMibTestCategory("IntegerIDs") -> TCFuture<void>
+			{
+				{
+					DMibTestPath("KeyFile");
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"]["AppID"] = 123456;
+					LoginDetails["App"]["InstallationID"] = 78901234;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpectTrue(bool(Result));
+				}
+
+				{
+					DMibTestPath("Repository beside InstallationID");
+
+					auto Result = co_await Provider(&CGitHub::f_Login, CEJsonSorted{"App"_= {"AppID"_= 123456, "InstallationID"_= 654321, "Repository"_= "octo-repo"}}).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, "The GitHub App login has no PrivateKey or PrivateKeyFile");
+				}
+
+				co_return {};
+			};
+
+			DMibTestCategory("MistypedSelector") -> TCFuture<void>
+			{
+				for (CStr Name : {"Repository", "Owner"})
+				{
+					DMibTestPath(Name);
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"][Name] = 654321;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, CStr("The GitHub App login {} must be a string"_f << Name));
+				}
+
+				{
+					DMibTestPath("InstallationID");
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"]["InstallationID"] = true;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, "The GitHub App login InstallationID must be a string or an integer");
+				}
+
+				co_return {};
+			};
+
+			DMibTestCategory("NullFields") -> TCFuture<void>
+			{
+				for (CStr Name : {"Repository", "Owner", "PrivateKey"})
+				{
+					DMibTestPath(Name);
+
+					CEJsonSorted LoginDetails = fLoginDetails({}, KeyFile);
+					LoginDetails["App"][Name] = nullptr;
+
+					auto Result = co_await Provider(&CGitHub::f_Login, fg_Move(LoginDetails)).f_Wrap();
+					DMibExpect(Result.f_GetExceptionStr(), ==, CStr("The GitHub App login {} must be a string"_f << Name));
+				}
 
 				co_return {};
 			};
