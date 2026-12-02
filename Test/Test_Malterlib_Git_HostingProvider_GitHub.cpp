@@ -125,6 +125,98 @@ namespace NGitHubPolicyTests
 		co_return m_nSends;
 	}
 
+	/// Holds the first request until f_Answer answers it, so a test can log in again while a REST read waits for its answer. Later
+	/// requests fail at once and are only counted, so a read that requests another page fails the test instead of waiting forever.
+	struct CHeldRequestGitHub : public CGitHub
+	{
+		TCFuture<CJsonSorted> f_Read(CStr _Path);
+		TCFuture<void> f_WaitForRequest();
+		TCFuture<void> f_Answer(CHttpClientActor::CResult _Result);
+		TCFuture<umint> f_GetRequests();
+
+		auto fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend)
+			-> TCFuture<CHttpClientActor::CResult> override
+		;
+
+		TCPromiseFuturePair<void> m_RequestStarted;
+		TCOptional<TCPromise<CHttpClientActor::CResult>> m_Answer;
+		umint m_nRequests = 0;
+	};
+
+	auto CHeldRequestGitHub::f_Read(CStr _Path) -> TCFuture<CJsonSorted>
+	{
+		co_return co_await fp_RestApi(_Path, "Read");
+	}
+
+	auto CHeldRequestGitHub::f_WaitForRequest() -> TCFuture<void>
+	{
+		co_await fg_Move(m_RequestStarted.m_Future);
+		co_return {};
+	}
+
+	auto CHeldRequestGitHub::f_Answer(CHttpClientActor::CResult _Result) -> TCFuture<void>
+	{
+		if (!m_Answer)
+			co_return DMibErrorInstance("No request is waiting");
+
+		auto Answer = fg_Move(*m_Answer);
+		m_Answer.f_Clear();
+		Answer.f_SetResult(fg_Move(_Result));
+		co_return {};
+	}
+
+	auto CHeldRequestGitHub::f_GetRequests() -> TCFuture<umint>
+	{
+		co_return m_nRequests;
+	}
+
+	auto CHeldRequestGitHub::fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend)
+		-> TCFuture<CHttpClientActor::CResult>
+	{
+		++m_nRequests;
+		if (m_nRequests > 1)
+			co_return DMibErrorInstance("Only one request was expected");
+
+		TCPromiseFuturePair<CHttpClientActor::CResult> Answer;
+		m_Answer = fg_Move(Answer.m_Promise);
+		m_RequestStarted.m_Promise.f_SetResult();
+
+		co_return co_await fg_Move(Answer.m_Future);
+	}
+
+	struct CReadAcrossLogin
+	{
+		TCAsyncResult<CJsonSorted> m_Result;
+		umint m_nRequests = 0;
+	};
+
+	/// Starts a REST read logged in with one token, logs in with another while the read waits for its first answer, then answers
+	/// it with _Answer.
+	TCFuture<CReadAcrossLogin> fg_ReadAcrossLogin(CHttpClientActor::CResult _Answer)
+	{
+		TCActor<CHeldRequestGitHub> Provider = fg_Construct();
+		auto DestroyProvider = co_await fg_AsyncDestroy(Provider);
+
+		CEJsonSorted OldLogin;
+		OldLogin["Token"] = "OldToken";
+		co_await Provider(&CGitHub::f_Login, fg_Move(OldLogin));
+
+		auto Read = Provider(&CHeldRequestGitHub::f_Read, "repos/octo-org/octo-repo").f_Call();
+		co_await Provider(&CHeldRequestGitHub::f_WaitForRequest);
+
+		CEJsonSorted NewLogin;
+		NewLogin["Token"] = "NewToken";
+		co_await Provider(&CGitHub::f_Login, fg_Move(NewLogin));
+
+		co_await Provider(&CHeldRequestGitHub::f_Answer, fg_Move(_Answer));
+
+		CReadAcrossLogin Result;
+		Result.m_Result = co_await fg_Move(Read).f_Wrap();
+		Result.m_nRequests = co_await Provider(&CHeldRequestGitHub::f_GetRequests);
+
+		co_return fg_Move(Result);
+	}
+
 	/// Holds each request until f_Answer answers it by its place in the order the requests arrived, so a test chooses the order in which
 	/// overlapping requests are answered.
 	struct CQueuedRequestGitHub : public CGitHub
@@ -4075,6 +4167,40 @@ namespace
 				auto AfterLogin = co_await GateProvider(&CGitHub::f_GetAccessToken);
 				DMibExpect(AfterLogin.m_Token, ==, "NewToken");
 				DMibExpectTrue(AfterLogin.m_Expires.f_IsValid());
+
+				co_return {};
+			};
+
+			DMibTestCategory("ReadAcrossLogin") -> TCFuture<void>
+			{
+				DMibTestCategory("LastPage") -> TCFuture<void>
+				{
+					CHttpClientActor::CResult Answer;
+					Answer.m_StatusCode = 200;
+					Answer.m_Body = R"-----({"name": "octo-repo"})-----";
+
+					auto Read = co_await fg_ReadAcrossLogin(fg_Move(Answer));
+					DMibExpect(Read.m_nRequests, ==, 1u);
+					DMibAssertTrue(bool(Read.m_Result));
+					DMibExpect((*Read.m_Result)["name"].f_String(), ==, "octo-repo");
+
+					co_return {};
+				};
+
+				DMibTestCategory("NextPage") -> TCFuture<void>
+				{
+					CHttpClientActor::CResult Answer;
+					Answer.m_StatusCode = 200;
+					Answer.m_Body = R"-----([{"name": "octo-repo"}])-----";
+					Answer.m_Headers["link"] = R"-----(<https://api.github.com/repos/octo-org/octo-repo?page=2>; rel="next")-----";
+
+					auto Read = co_await fg_ReadAcrossLogin(fg_Move(Answer));
+					DMibExpect(Read.m_nRequests, ==, 1u);
+					DMibAssertFalse(bool(Read.m_Result));
+					DMibExpect(Read.m_Result.f_GetExceptionStr(), ==, "Read: The GitHub login changed while the result was being requested");
+
+					co_return {};
+				};
 
 				co_return {};
 			};
