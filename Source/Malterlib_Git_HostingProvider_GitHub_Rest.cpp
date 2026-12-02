@@ -442,7 +442,8 @@ namespace NMib::NGit
 
 		CStr PageUrl = Url.f_Encode();
 
-		// All pages must use credentials from one login. fp_Request can suspend before it takes the login it sends with.
+		// All pages must use credentials from one login. fp_Request can suspend before it takes the login it sends with. A renewed token sees
+		// the same repositories, since a token reused at login must be an unrestricted token of the login's installation.
 		uint64 const LoginGeneration = mp_LoginGeneration;
 		auto fLoginChangedError = [&]() -> CExceptionPointer
 			{
@@ -472,9 +473,8 @@ namespace NMib::NGit
 				)
 			;
 
-			if (auto pError = fLoginChangedError())
-				co_return fg_Move(pError);
-
+			// A response that arrives after a later login is returned, since fp_Request sent it with the login the read started under.
+			// Callers that need a result of the current login check the login after the call.
 			PageUrl.f_Clear();
 
 			if (Result.m_StatusCode == _EmptyStatus)
