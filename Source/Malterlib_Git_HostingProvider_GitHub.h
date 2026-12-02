@@ -5,10 +5,49 @@
 
 #include "Malterlib_Git_HostingProvider.h"
 
+#include <Mib/Concurrency/ActorSequencerActor>
 #include <Mib/Web/HttpClient>
 
 namespace NMib::NGit
 {
+	struct CGitHubRequestLimiter : public NConcurrency::CActor
+	{
+		CGitHubRequestLimiter(umint _MaxConcurrent = mc_MaxConcurrentRequests, uint32 _MaxPoints = mc_MaxPointsPerWindow, fp64 _WindowSeconds = mc_WindowSeconds);
+		~CGitHubRequestLimiter();
+
+		static NConcurrency::TCWrapped<NConcurrency::TCActor<CGitHubRequestLimiter>> fs_GetShared(NConcurrency::CConcurrencyManager &_Manager);
+
+		NConcurrency::TCFuture<NConcurrency::CActorSubscription> f_Acquire(uint32 _Points, NTime::CTime _NotAfter);
+		NConcurrency::TCFuture<void> f_Pause(fp64 _Seconds);
+
+		// GitHub allows 100 concurrent requests and 900 points a minute, where a read costs 1 point and a write 5
+		static constexpr umint mc_MaxConcurrentRequests = 20;
+		static constexpr uint32 mc_MaxPointsPerWindow = 800;
+		static constexpr fp64 mc_WindowSeconds = 60.0;
+		static constexpr uint32 mc_ReadPoints = 1;
+		static constexpr uint32 mc_WritePoints = 5;
+
+	private:
+		struct CSpent
+		{
+			fp64 m_Time = 0.0; // Of fsp_Now
+			uint32 m_Points = 0;
+		};
+
+		NConcurrency::TCFuture<void> fp_Destroy() override;
+		fp64 fp_WaitSeconds(uint32 _Points);
+		static fp64 fsp_Now();
+
+		static constexpr fp64 mcp_MinWaitSeconds = 0.01; // fg_Timeout needs at least a millisecond
+
+		NConcurrency::TCSequencer<void> mp_Sequencer;
+		NContainer::TCVector<CSpent> mp_Spent; // The requests started in the last window, oldest first
+		fp64 mp_PausedUntil = 0.0;             // Of fsp_Now: requests wait until then for a rate limit to reset
+		fp64 mp_WindowSeconds;
+		uint32 mp_MaxPoints;
+		uint32 mp_nSpentPoints = 0;
+	};
+
 	struct CGitHostingProvider_GitHub : public CGitHostingProvider
 	{
 		struct CFieldTranslationPair
@@ -152,14 +191,38 @@ namespace NMib::NGit
 		;
 
 		static NTime::CTime fs_ParseTime(CStr const &_Time);
+		static NTime::CTime fs_ParseHttpDate(CStr const &_Date);
 		static CStr fs_CreateAppJwt(CStr const &_AppID, CSecureByteVector const &_PrivateKey, NTime::CTime const &_Now);
 		static CStr fs_FormatTime(NTime::CTime const &_Time);
 
 		static bool fs_MergeRestPage(CJsonSorted &o_Result, CJsonSorted &&_Page, CStr const &_PagedArrayMember, umint _MaxItems);
 		static CStr fs_GetNextPageUrl(CStr const &_LinkHeader);
 		static TCOptional<CGitHostingProviderRateLimit> fs_GetRateLimit(uint32 _StatusCode, TCMap<CStr, CStr, CCompareNoCase> const &_Headers, CStr const &_Body, NTime::CTime const &_Now);
+		static auto fs_GetGraphQlRateLimit(TCMap<CStr, CStr, CCompareNoCase> const &_Headers, CStr const &_Body, NTime::CTime const &_Now) -> TCOptional<CGitHostingProviderRateLimit>;
 
 	protected:
+		enum class ERequestAuthorization : uint8
+		{
+			mc_AccessToken // fp_Request passes the Authorization header of the access token, which it renews when needed
+			, mc_Caller    // The request authorizes itself
+		};
+
+		enum class ERequestApi : uint8
+		{
+			mc_Rest
+			, mc_GraphQl // Also answers rate limits with 200
+		};
+
+		enum class ERequestIdempotency : uint8
+		{
+			mc_Idempotent // Sending it twice has the effect of sending it once, so a failed connection is retried
+			, mc_NotIdempotent
+		};
+
+		using FSendRequest = NFunction::TCFunctionMovable<TCFuture<CHttpClientActor::CResult> (CStr const &_Authorization)>;
+
+		TCFuture<CHttpClientActor::CResult> fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend);
+		static TCOptional<fp64> fsp_RateLimitWaitSeconds(CHttpClientActor::CResult const &_Result, umint _iAttempt, ERequestApi _Api);
 		virtual auto fp_RestApi
 			(
 				CStr _Path
@@ -271,10 +334,19 @@ namespace NMib::NGit
 		TCFuture<CUser> fp_GetAppUser();
 		TCFuture<TCMap<CStr, CStr>> fp_GetRestHeaders();
 		static TCMap<CStr, CStr> fsp_GetPublicRestHeaders();
+		static TCMap<CStr, CStr> fsp_WithAuthorization(TCMap<CStr, CStr> const &_Headers, CStr const &_Authorization);
 		CExceptionPointer fp_GetRestError(CStr const &_Description, CHttpClientActor::CResult const &_Result, CFieldTranslations const &_FieldTranslation);
 
 		// GitHub's API answers within seconds, so a request that gets almost nothing for this long has stalled and would otherwise wait forever
 		static constexpr fp64 mcp_StallTimeout = 120.0;
+		static constexpr umint mcp_MaxAttempts = 5;
+		static constexpr fp64 mcp_MaxRateLimitWaitSeconds = 300.0;   // A rate limit that resets later than this fails the request
+		static constexpr fp64 mcp_RateLimitResetMarginSeconds = 1.0; // Doubled for each further attempt
+		static constexpr umint mcp_MaxConnectionAttempts = 3;
+		static constexpr fp64 mcp_ConnectionRetrySeconds = 1.0;      // Doubled for each further attempt
+		// A token that expires sooner than this is renewed before a request is sent with it: a minute more than mcp_StallTimeout, which
+		// the request can take to connect
+		static constexpr fp64 mcp_TokenSendMarginSeconds = 180.0;
 
 		TCActor<CHttpClientActor> mp_HttpClientActor{fg_Construct(CHttpClientActor::CCertificateConfig{}, mcp_StallTimeout)};
 		CStr mp_Token;

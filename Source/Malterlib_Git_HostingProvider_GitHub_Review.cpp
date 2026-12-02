@@ -662,9 +662,21 @@ namespace NMib::NGit
 		auto RepositorySlug = co_await fp_SplitRepositorySlug(_Repository);
 
 		NWeb::NHTTP::CURL Url("https://api.github.com/{}"_f << fs_ReactionPath(RepositorySlug.m_Owner, RepositorySlug.m_Name, _Subject, _ID));
-		auto Headers = co_await fp_GetRestHeaders();
 
-		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_Post, Url.f_Encode(), fg_Move(Headers), CJsonSorted{"content"_j= _Content});
+		auto Result = co_await fp_Request
+			(
+				CGitHubRequestLimiter::mc_WritePoints
+				, ERequestAuthorization::mc_AccessToken
+				, ERequestApi::mc_Rest
+				, ERequestIdempotency::mc_NotIdempotent
+				, [this, EncodedUrl = Url.f_Encode(), _Content](CStr const &_Authorization)
+				{
+					return mp_HttpClientActor(&CHttpClientActor::f_Post, EncodedUrl, fsp_WithAuthorization(fsp_GetPublicRestHeaders(), _Authorization), CJsonSorted{"content"_j= _Content})
+						.f_Call()
+					;
+				}
+			)
+		;
 
 		if (Result.m_StatusCode != 201 && Result.m_StatusCode != 200)
 			co_return fp_GetRestError("Failed to add a reaction in repository '{}': GitHub post request"_f << _Repository, Result, {});

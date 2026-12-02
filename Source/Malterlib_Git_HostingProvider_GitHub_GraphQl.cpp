@@ -9,18 +9,25 @@ namespace NMib::NGit
 {
 	TCFuture<CJsonSorted> CGitHostingProvider_GitHub::fp_GraphQlApi(CStr _Query, CJsonSorted _Variables)
 	{
-		co_await fp_EnsureAccessToken();
-
 		CJsonSorted QueryJson;
 		QueryJson["query"] = fg_Move(_Query);
 		QueryJson["variables"] = fg_Move(_Variables);
 
-		TCMap<CStr, CStr> Headers = {{"User-Agent", "MalterlibGitHostingProvider"}};
+		bool bMutation = QueryJson["query"].f_String().f_Trim().f_StartsWith("mutation");
 
-		if (mp_Token)
-			Headers["Authorization"] = "Bearer {}"_f << mp_Token;
-
-		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_Post, "https://api.github.com/graphql", fg_Move(Headers), fg_Move(QueryJson));
+		auto Result = co_await fp_Request
+			(
+				bMutation ? CGitHubRequestLimiter::mc_WritePoints : CGitHubRequestLimiter::mc_ReadPoints
+				, ERequestAuthorization::mc_AccessToken
+				, ERequestApi::mc_GraphQl
+				, bMutation ? ERequestIdempotency::mc_NotIdempotent : ERequestIdempotency::mc_Idempotent
+				, [this, QueryJson](CStr const &_Authorization)
+				{
+					auto Headers = fsp_WithAuthorization({{"User-Agent", "MalterlibGitHostingProvider"}}, _Authorization);
+					return mp_HttpClientActor(&CHttpClientActor::f_Post, "https://api.github.com/graphql", fg_Move(Headers), QueryJson).f_Call();
+				}
+			)
+		;
 
 		if (Result.m_StatusCode != 200)
 		{

@@ -166,6 +166,38 @@ namespace NMib::NGit
 		return RateLimit;
 	}
 
+	// GraphQL answers a rate limit with 200 and an error in its errors: one of the type RATE_LIMITED for a primary limit, or
+	// one whose message names a secondary rate limit. The headers then tell the reset as for REST.
+	auto CGitHostingProvider_GitHub::fs_GetGraphQlRateLimit(TCMap<CStr, CStr, CCompareNoCase> const &_Headers, CStr const &_Body, NTime::CTime const &_Now)
+		-> TCOptional<CGitHostingProviderRateLimit>
+	{
+		CJsonSorted Json;
+		try
+		{
+			Json = CJsonSorted::fs_FromString(_Body);
+		}
+		catch (NException::CException const &)
+		{
+			return {};
+		}
+
+		auto *pErrors = Json.f_IsObject() ? Json.f_GetMember("errors", EJsonType_Array) : nullptr;
+		if (!pErrors)
+			return {};
+
+		for (auto &Error : pErrors->f_Array())
+		{
+			if (!Error.f_IsObject())
+				continue;
+
+			CStr Message = Error.f_GetMemberValue("message", CStr()).f_String();
+			if (Error.f_GetMemberValue("type", CStr()).f_String() == "RATE_LIMITED" || Message.f_FindNoCase("secondary rate limit") >= 0)
+				return fs_GetRateLimit(429, _Headers, Message, _Now);
+		}
+
+		return {};
+	}
+
 	CStr CGitHostingProvider_GitHub::fs_GetNextPageUrl(CStr const &_LinkHeader)
 	{
 		CStr Rel;
@@ -241,6 +273,139 @@ namespace NMib::NGit
 		return true;
 	}
 
+	TCMap<CStr, CStr> CGitHostingProvider_GitHub::fsp_WithAuthorization(TCMap<CStr, CStr> const &_Headers, CStr const &_Authorization)
+	{
+		TCMap<CStr, CStr> Headers = _Headers;
+		if (_Authorization)
+			Headers["Authorization"] = _Authorization;
+
+		return Headers;
+	}
+
+	/// Returns how long to wait before sending again a request whose answer is _Result, or nothing when the answer isn't a rate
+	/// limit, or the limit resets more than mcp_MaxRateLimitWaitSeconds later. The reset is a time on GitHub's clock, so the
+	/// wait is measured from the Date of the answer, not on this clock. GitHub gives the reset in whole seconds and can still
+	/// refuse at it, so a margin that doubles with each attempt is added.
+	TCOptional<fp64> CGitHostingProvider_GitHub::fsp_RateLimitWaitSeconds(CHttpClientActor::CResult const &_Result, umint _iAttempt, ERequestApi _Api)
+	{
+		auto ServerNow = NTime::CTime::fs_NowUTC();
+		if (auto *pDate = _Result.m_Headers.f_FindEqual("Date"))
+		{
+			if (auto ServerDate = fs_ParseHttpDate(*pDate); ServerDate.f_IsValid())
+				ServerNow = ServerDate;
+		}
+
+		auto RateLimit
+			= _Api == ERequestApi::mc_GraphQl && _Result.m_StatusCode == 200
+			? fs_GetGraphQlRateLimit(_Result.m_Headers, _Result.m_Body, ServerNow)
+			: fs_GetRateLimit(_Result.m_StatusCode, _Result.m_Headers, _Result.m_Body, ServerNow)
+		;
+		if (!RateLimit)
+			return {};
+
+		// A rate limit that doesn't tell its reset is waited out for a minute, as GitHub asks for secondary limits
+		fp64 ResetSeconds = 60.0;
+		if (RateLimit->m_ResetTime.f_IsValid())
+			ResetSeconds = fg_Max((RateLimit->m_ResetTime - ServerNow).f_GetSecondsFraction(), 0.0);
+
+		if (ResetSeconds > mcp_MaxRateLimitWaitSeconds)
+			return {};
+
+		return ResetSeconds + mcp_RateLimitResetMarginSeconds * fp64(uint64(1) << (_iAttempt - 1));
+	}
+
+	/// Sends the request that _fSend makes, which costs _Points of GitHub's secondary rate limit, while it holds a slot of the
+	/// GitHub request limiter of its concurrency manager. An answer that a rate limit refused pauses every request of the limiter,
+	/// before the slot is released, and is sent again after the pause, for at most mcp_MaxAttempts attempts. Other
+	/// answers, and that of the last attempt, are returned as they are. An idempotent request whose connection failed, as when
+	/// GitHub closes it without an answer, is sent again after a short wait, for at most mcp_MaxConnectionAttempts attempts. A
+	/// request is sent at most mcp_MaxAttempts times in all.
+	/// _fSend is called once per attempt and has to make the whole request each time, with the Authorization header it is
+	/// given, which is fresh for each attempt. A request that waited while the provider logged in again fails instead of being
+	/// sent with the other login.
+	auto CGitHostingProvider_GitHub::fp_Request(uint32 _Points, ERequestAuthorization _Authorization, ERequestApi _Api, ERequestIdempotency _Idempotency, FSendRequest _fSend)
+		-> TCFuture<CHttpClientActor::CResult>
+	{
+		co_await ECoroutineFlag_CaptureExceptions;
+
+		auto Limiter = co_await CGitHubRequestLimiter::fs_GetShared(f_ConcurrencyManager());
+		uint64 LoginGeneration = mp_LoginGeneration;
+
+		umint iConnectionAttempt = 1;
+		umint nSends = 0;
+		for (umint iAttempt = 1;;)
+		{
+			// Renewing is a request of its own, so it happens before this one takes a slot
+			NTime::CTime TokenNotAfter;
+			if (_Authorization == ERequestAuthorization::mc_AccessToken)
+			{
+				if (mp_LoginGeneration != LoginGeneration)
+					co_return DMibErrorInstance("The GitHub login changed while the request waited to be sent");
+
+				co_await fp_EnsureAccessToken();
+
+				if (mp_AppLogin && mp_AppLogin->m_TokenExpires.f_IsValid())
+					TokenNotAfter = mp_AppLogin->m_TokenExpires - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(mcp_TokenSendMarginSeconds);
+
+				// A token that looks too old right after renewing, as with a skewed clock, is sent as it is instead of renewed again
+				if (TokenNotAfter.f_IsValid() && TokenNotAfter < NTime::CTime::fs_NowUTC())
+					TokenNotAfter = {};
+			}
+
+			CHttpClientActor::CResult Result;
+			bool bRetry = false;
+			bool bConnectionFailed = false;
+			{
+				auto Slot = co_await Limiter(&CGitHubRequestLimiter::f_Acquire, _Points, TokenNotAfter);
+
+				// The token got too old while the request waited for a slot: renew it and wait again
+				if (!Slot)
+					continue;
+
+				if (mp_LoginGeneration != LoginGeneration)
+					co_return DMibErrorInstance("The GitHub login changed while the request waited to be sent");
+
+				CStr Authorization;
+				if (_Authorization == ERequestAuthorization::mc_AccessToken && mp_Token)
+					Authorization = "Bearer {}"_f << mp_Token;
+
+				auto SendResult = co_await _fSend(Authorization).f_Wrap();
+				++nSends;
+
+				if (!SendResult)
+				{
+					if (_Idempotency != ERequestIdempotency::mc_Idempotent || iConnectionAttempt >= mcp_MaxConnectionAttempts || nSends >= mcp_MaxAttempts)
+						co_return SendResult.f_GetException();
+
+					bConnectionFailed = true;
+				}
+				else
+				{
+					Result = fg_Move(*SendResult);
+
+					if (auto WaitSeconds = fsp_RateLimitWaitSeconds(Result, iAttempt, _Api))
+					{
+						co_await Limiter(&CGitHubRequestLimiter::f_Pause, *WaitSeconds);
+						bRetry = nSends < mcp_MaxAttempts;
+					}
+				}
+			}
+
+			// Waits without holding the slot
+			if (bConnectionFailed)
+			{
+				co_await fg_Timeout(mcp_ConnectionRetrySeconds * fp64(uint64(1) << (iConnectionAttempt - 1)));
+				++iConnectionAttempt;
+				continue;
+			}
+
+			if (!bRetry)
+				co_return fg_Move(Result);
+
+			++iAttempt;
+		}
+	}
+
 	auto CGitHostingProvider_GitHub::fp_RestApi
 		(
 			CStr _Path
@@ -279,10 +444,18 @@ namespace NMib::NGit
 
 		while (PageUrl)
 		{
-			// Per page, since an App's installation token can expire during a long enumeration
-			auto Headers = co_await fp_GetRestHeaders();
-
-			auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_Get, PageUrl, fg_Move(Headers));
+			auto Result = co_await fp_Request
+				(
+					CGitHubRequestLimiter::mc_ReadPoints
+					, ERequestAuthorization::mc_AccessToken
+					, ERequestApi::mc_Rest
+					, ERequestIdempotency::mc_Idempotent
+					, [this, PageUrl](CStr const &_Authorization)
+					{
+						return mp_HttpClientActor(&CHttpClientActor::f_Get, PageUrl, fsp_WithAuthorization(fsp_GetPublicRestHeaders(), _Authorization)).f_Call();
+					}
+				)
+			;
 
 			PageUrl.f_Clear();
 
@@ -312,9 +485,18 @@ namespace NMib::NGit
 
 		NWeb::NHTTP::CURL Url("https://api.github.com/{}"_f << _Path);
 
-		auto Headers = co_await fp_GetRestHeaders();
-
-		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_Put, Url.f_Encode(), fg_Move(Headers), fg_Move(_Value));
+		auto Result = co_await fp_Request
+			(
+				CGitHubRequestLimiter::mc_WritePoints
+				, ERequestAuthorization::mc_AccessToken
+				, ERequestApi::mc_Rest
+				, ERequestIdempotency::mc_Idempotent
+				, [this, EncodedUrl = Url.f_Encode(), _Value](CStr const &_Authorization)
+				{
+					return mp_HttpClientActor(&CHttpClientActor::f_Put, EncodedUrl, fsp_WithAuthorization(fsp_GetPublicRestHeaders(), _Authorization), _Value).f_Call();
+				}
+			)
+		;
 
 		if (Result.m_StatusCode != _ExpectedStatus)
 			co_return fp_GetRestError("{}: GitHub put request"_f << _ErrorDescription, Result, _FieldTranslation);
@@ -328,9 +510,18 @@ namespace NMib::NGit
 
 		NWeb::NHTTP::CURL Url("https://api.github.com/{}"_f << _Path);
 
-		auto Headers = co_await fp_GetRestHeaders();
-
-		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_Post, Url.f_Encode(), fg_Move(Headers), fg_Move(_Value));
+		auto Result = co_await fp_Request
+			(
+				CGitHubRequestLimiter::mc_WritePoints
+				, ERequestAuthorization::mc_AccessToken
+				, ERequestApi::mc_Rest
+				, ERequestIdempotency::mc_NotIdempotent
+				, [this, EncodedUrl = Url.f_Encode(), _Value](CStr const &_Authorization)
+				{
+					return mp_HttpClientActor(&CHttpClientActor::f_Post, EncodedUrl, fsp_WithAuthorization(fsp_GetPublicRestHeaders(), _Authorization), _Value).f_Call();
+				}
+			)
+		;
 
 		if (Result.m_StatusCode != _ExpectedStatus)
 			co_return fp_GetRestError("{}: GitHub post request"_f << _ErrorDescription, Result, _FieldTranslation);
@@ -346,9 +537,18 @@ namespace NMib::NGit
 
 		NWeb::NHTTP::CURL Url("https://api.github.com/{}"_f << _Path);
 
-		auto Headers = co_await fp_GetRestHeaders();
-
-		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_Patch, Url.f_Encode(), fg_Move(Headers), fg_Move(_Value));
+		auto Result = co_await fp_Request
+			(
+				CGitHubRequestLimiter::mc_WritePoints
+				, ERequestAuthorization::mc_AccessToken
+				, ERequestApi::mc_Rest
+				, ERequestIdempotency::mc_NotIdempotent
+				, [this, EncodedUrl = Url.f_Encode(), _Value](CStr const &_Authorization)
+				{
+					return mp_HttpClientActor(&CHttpClientActor::f_Patch, EncodedUrl, fsp_WithAuthorization(fsp_GetPublicRestHeaders(), _Authorization), _Value).f_Call();
+				}
+			)
+		;
 
 		if (Result.m_StatusCode != _ExpectedStatus)
 			co_return fp_GetRestError("{}: GitHub patch request"_f << _ErrorDescription, Result, _FieldTranslation);
@@ -383,6 +583,7 @@ namespace NMib::NGit
 		SendData.m_Size = _DataSize;
 		SendData.m_fRead = fg_Move(_fReadData);
 
+		// Streamed, so not through fp_Request, which can send a request again
 		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_SendRequest, fg_Move(Request));
 
 		if (Result.m_StatusCode != _ExpectedStatus)
@@ -408,6 +609,7 @@ namespace NMib::NGit
 
 		Request.m_bFollowRedirects = true;
 
+		// Streamed, so not through fp_Request, which can send a request again
 		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_SendRequest, fg_Move(Request));
 
 		if (Result.m_StatusCode != _ExpectedStatus)
@@ -442,6 +644,7 @@ namespace NMib::NGit
 
 		Request.m_bFollowRedirects = true;
 
+		// Streamed, so not through fp_Request, which can send a request again
 		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_SendRequest, fg_Move(Request));
 
 		if (Result.m_StatusCode != _ExpectedStatus)
@@ -458,9 +661,18 @@ namespace NMib::NGit
 
 		CStr PageUrl = Url.f_Encode();
 
-		auto Headers = co_await fp_GetRestHeaders();
-
-		auto Result = co_await mp_HttpClientActor(&CHttpClientActor::f_Delete, PageUrl, fg_Move(Headers));
+		auto Result = co_await fp_Request
+			(
+				CGitHubRequestLimiter::mc_WritePoints
+				, ERequestAuthorization::mc_AccessToken
+				, ERequestApi::mc_Rest
+				, ERequestIdempotency::mc_Idempotent
+				, [this, PageUrl](CStr const &_Authorization)
+				{
+					return mp_HttpClientActor(&CHttpClientActor::f_Delete, PageUrl, fsp_WithAuthorization(fsp_GetPublicRestHeaders(), _Authorization)).f_Call();
+				}
+			)
+		;
 
 		if (Result.m_StatusCode != _ExpectedStatus)
 			co_return fp_GetRestError("{}: GitHub delete request"_f << _ErrorDescription, Result, {});

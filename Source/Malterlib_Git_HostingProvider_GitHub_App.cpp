@@ -66,18 +66,35 @@ namespace NMib::NGit
 		if (!mp_AppLogin)
 			co_return DMibErrorInstance("{}: not logged in as a GitHub App"_f << _ErrorDescription);
 
-		TCMap<CStr, CStr> Headers = fsp_GetPublicRestHeaders();
+		auto AppID = mp_AppLogin->m_AppID;
+		auto PrivateKey = mp_AppLogin->m_PrivateKey;
 		{
+			// Signed again for each attempt, since waits for rate limits can outlast a token
 			auto CaptureScope = co_await (g_CaptureExceptions % CStr("{}: could not sign the GitHub App token"_f << _ErrorDescription));
-			Headers["Authorization"] = "Bearer {}"_f << fs_CreateAppJwt(mp_AppLogin->m_AppID, mp_AppLogin->m_PrivateKey, NTime::CTime::fs_NowUTC());
+			fs_CreateAppJwt(AppID, PrivateKey, NTime::CTime::fs_NowUTC());
 		}
 
 		CStr Url = NWeb::NHTTP::CURL("https://api.github.com/{}"_f << _Path).f_Encode();
 
-		auto Result
-			= _Method == CHttpClientActor::EMethod_POST
-			? co_await mp_HttpClientActor(&CHttpClientActor::f_Post, Url, fg_Move(Headers), _PostBody.f_IsValid() ? fg_Move(_PostBody) : CJsonSorted(EJsonType_Object))
-			: co_await mp_HttpClientActor(&CHttpClientActor::f_Get, Url, fg_Move(Headers))
+		if (_Method == CHttpClientActor::EMethod_POST && !_PostBody.f_IsValid())
+			_PostBody = CJsonSorted(EJsonType_Object);
+
+		auto Result = co_await fp_Request
+			(
+				_Method == CHttpClientActor::EMethod_POST ? CGitHubRequestLimiter::mc_WritePoints : CGitHubRequestLimiter::mc_ReadPoints
+				, ERequestAuthorization::mc_Caller
+				, ERequestApi::mc_Rest
+				, _Method == CHttpClientActor::EMethod_POST ? ERequestIdempotency::mc_NotIdempotent : ERequestIdempotency::mc_Idempotent
+				, [this, _Method, Url, _PostBody, AppID, PrivateKey](CStr const &_Authorization)
+				{
+					auto Headers = fsp_WithAuthorization(fsp_GetPublicRestHeaders(), "Bearer {}"_f << fs_CreateAppJwt(AppID, PrivateKey, NTime::CTime::fs_NowUTC()));
+
+					if (_Method == CHttpClientActor::EMethod_POST)
+						return mp_HttpClientActor(&CHttpClientActor::f_Post, Url, Headers, _PostBody).f_Call();
+
+					return mp_HttpClientActor(&CHttpClientActor::f_Get, Url, Headers).f_Call();
+				}
+			)
 		;
 
 		if (Result.m_StatusCode != _ExpectedStatus)

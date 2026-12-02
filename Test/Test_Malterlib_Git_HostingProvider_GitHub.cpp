@@ -68,6 +68,62 @@ namespace NGitHubPolicyTests
 		co_return co_await fg_Move(Key.m_Future);
 	}
 
+	/// Sends fp_Request's attempts to a list of answers, repeating the last one, and counts them. An answer with status 0
+	/// fails the connection.
+	struct CAnswerGitHub : public CGitHub
+	{
+		using CGitHub::ERequestApi;
+		using CGitHub::ERequestIdempotency;
+
+		struct COutcome
+		{
+			uint32 m_StatusCode = 0;
+			umint m_nSends = 0;
+		};
+
+		TCFuture<COutcome> f_Request(TCVector<CHttpClientActor::CResult> _Answers, ERequestIdempotency _Idempotency);
+		TCFuture<umint> f_GetSends();
+
+		using CGitHub::fsp_RateLimitWaitSeconds;
+
+		TCVector<CHttpClientActor::CResult> m_Answers;
+		umint m_nSends = 0;
+	};
+
+	auto CAnswerGitHub::f_Request(TCVector<CHttpClientActor::CResult> _Answers, ERequestIdempotency _Idempotency) -> TCFuture<COutcome>
+	{
+		m_Answers = fg_Move(_Answers);
+		m_nSends = 0;
+
+		auto Result = co_await fp_Request
+			(
+				NMib::NGit::CGitHubRequestLimiter::mc_ReadPoints
+				, ERequestAuthorization::mc_Caller
+				, ERequestApi::mc_Rest
+				, _Idempotency
+				, [this](CStr const &_Authorization)
+				{
+					TCPromise<CHttpClientActor::CResult> Promise;
+					auto &Answer = m_Answers[fg_Min(m_nSends, m_Answers.f_GetLen() - 1)];
+					if (Answer.m_StatusCode == 0)
+						Promise.f_SetException(DMibErrorInstance("libcurl failed (52): Server returned nothing (no headers, no data)"));
+					else
+						Promise.f_SetResult(Answer);
+					++m_nSends;
+
+					return Promise.f_MoveFuture();
+				}
+			)
+		;
+
+		co_return COutcome{.m_StatusCode = Result.m_StatusCode, .m_nSends = m_nSends};
+	}
+
+	auto CAnswerGitHub::f_GetSends() -> TCFuture<umint>
+	{
+		co_return m_nSends;
+	}
+
 	struct CMockGitHubState
 	{
 		TCVector<CStr> m_Rulesets;                                             // JSON responses from rulesets/{id}.
@@ -3097,6 +3153,33 @@ namespace
 
 					Headers["x-ratelimit-remaining"] = "0";
 					DMibExpectFalse(bool(CGitHub::fs_GetRateLimit(404, Headers, {}, Now)));
+
+					// A 200 that used the last point, also one whose content names a rate limit
+					DMibExpectFalse(bool(CGitHub::fs_GetRateLimit(200, Headers, R"({"title": "RATE_LIMITED"})", Now)));
+					DMibExpectFalse(bool(CGitHub::fs_GetGraphQlRateLimit(Headers, R"({"data": {"title": "RATE_LIMITED"}})", Now)));
+				};
+
+				DMibTestCategory("GraphQlPrimaryLimit")
+				{
+					TCMap<CStr, CStr, CCompareNoCase> Headers;
+					Headers["x-ratelimit-remaining"] = "0";
+					Headers["x-ratelimit-reset"] = "1791809490";
+
+					CStr Body = R"({"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded for user ID 1."}]})";
+					auto RateLimit = CGitHub::fs_GetGraphQlRateLimit(Headers, Body, Now);
+					DMibAssertTrue(bool(RateLimit));
+					DMibExpect(RateLimit->m_ResetTime, ==, NTime::CTimeConvert::fs_FromUnixSeconds(1791809490));
+				};
+
+				DMibTestCategory("GraphQlSecondaryLimit")
+				{
+					TCMap<CStr, CStr, CCompareNoCase> Headers;
+					Headers["x-ratelimit-remaining"] = "4000";
+
+					CStr Body = R"({"errors": [{"message": "You have exceeded a secondary rate limit. Please wait a few minutes."}]})";
+					auto RateLimit = CGitHub::fs_GetGraphQlRateLimit(Headers, Body, Now);
+					DMibAssertTrue(bool(RateLimit));
+					DMibExpect(RateLimit->m_ResetTime, ==, Now + NTime::CTimeSpanConvert::fs_CreateSecondSpan(60));
 				};
 
 				DMibTestCategory("SecondaryLimitWithoutRetryAfter")
@@ -3507,6 +3590,235 @@ namespace
 					co_return {};
 				};
 
+				co_return {};
+			};
+
+			co_return {};
+		};
+
+		DMibTestSuite("RateLimitRetry") -> TCFuture<void>
+		{
+			TCActor<CAnswerGitHub> Provider = fg_Construct();
+			auto DestroyProvider = co_await fg_AsyncDestroy(Provider);
+
+			auto fAnswer = [](uint32 _StatusCode, CStr const &_RetryAfter)
+				{
+					CHttpClientActor::CResult Result;
+					Result.m_StatusCode = _StatusCode;
+					if (_RetryAfter)
+						Result.m_Headers["Retry-After"] = _RetryAfter;
+
+					return Result;
+				}
+			;
+
+			DMibTestCategory("RetriedAfterReset") -> TCFuture<void>
+			{
+				auto Start = NTime::CTime::fs_NowUTC();
+				auto Outcome = co_await Provider
+					(
+						&CAnswerGitHub::f_Request
+						, TCVector<CHttpClientActor::CResult>{fAnswer(403, "1"), fAnswer(200, {})}
+						, CAnswerGitHub::ERequestIdempotency::mc_Idempotent
+					)
+				;
+				DMibExpect(Outcome.m_StatusCode, ==, 200u);
+				DMibExpect(Outcome.m_nSends, ==, 2u);
+				DMibExpect((NTime::CTime::fs_NowUTC() - Start).f_GetSecondsFraction(), >=, 0.9);
+				co_return {};
+			};
+
+			DMibTestCategory("ConnectionFailureRetried") -> TCFuture<void>
+			{
+				TCActor<CAnswerGitHub> Provider = fg_Construct();
+				auto DestroyProvider = co_await fg_AsyncDestroy(Provider);
+
+				auto Outcome = co_await Provider
+					(
+						&CAnswerGitHub::f_Request
+						, TCVector<CHttpClientActor::CResult>{fAnswer(0, {}), fAnswer(200, {})}
+						, CAnswerGitHub::ERequestIdempotency::mc_Idempotent
+					)
+				;
+				DMibExpect(Outcome.m_StatusCode, ==, 200u);
+				DMibExpect(Outcome.m_nSends, ==, 2u);
+
+				co_return {};
+			};
+
+			DMibTestCategory("ConnectionFailureAttemptsLimited") -> TCFuture<void>
+			{
+				TCActor<CAnswerGitHub> Provider = fg_Construct();
+				auto DestroyProvider = co_await fg_AsyncDestroy(Provider);
+
+				auto Outcome = co_await Provider(&CAnswerGitHub::f_Request, TCVector<CHttpClientActor::CResult>{fAnswer(0, {})}, CAnswerGitHub::ERequestIdempotency::mc_Idempotent).f_Wrap();
+				DMibExpectFalse(bool(Outcome));
+				DMibExpect(co_await Provider(&CAnswerGitHub::f_GetSends), ==, 3u);
+
+				co_return {};
+			};
+
+			DMibTestCategory("MixedFailuresAttemptsLimited") -> TCFuture<void>
+			{
+				TCActor<CAnswerGitHub> Provider = fg_Construct();
+				auto DestroyProvider = co_await fg_AsyncDestroy(Provider);
+
+				auto Outcome = co_await Provider
+					(
+						&CAnswerGitHub::f_Request
+						, TCVector<CHttpClientActor::CResult>{fAnswer(0, {}), fAnswer(0, {}), fAnswer(429, "0"), fAnswer(429, "0"), fAnswer(429, "0"), fAnswer(200, {})}
+						, CAnswerGitHub::ERequestIdempotency::mc_Idempotent
+					)
+				;
+				DMibExpect(Outcome.m_StatusCode, ==, 429u);
+				DMibExpect(Outcome.m_nSends, ==, 5u);
+
+				co_return {};
+			};
+
+			DMibTestCategory("ConnectionFailureNotIdempotent") -> TCFuture<void>
+			{
+				TCActor<CAnswerGitHub> Provider = fg_Construct();
+				auto DestroyProvider = co_await fg_AsyncDestroy(Provider);
+
+				auto Outcome = co_await Provider
+					(
+						&CAnswerGitHub::f_Request
+						, TCVector<CHttpClientActor::CResult>{fAnswer(0, {}), fAnswer(200, {})}
+						, CAnswerGitHub::ERequestIdempotency::mc_NotIdempotent
+					)
+					.f_Wrap()
+				;
+				DMibExpectFalse(bool(Outcome));
+				DMibExpect(co_await Provider(&CAnswerGitHub::f_GetSends), ==, 1u);
+
+				co_return {};
+			};
+
+			DMibTestCategory("UnknownReset")
+			{
+				auto WaitSeconds = CAnswerGitHub::fsp_RateLimitWaitSeconds(fAnswer(429, {}), 1, CAnswerGitHub::ERequestApi::mc_Rest);
+				DMibAssertTrue(bool(WaitSeconds));
+				DMibExpect(*WaitSeconds, ==, 61.0);
+			};
+
+			DMibTestCategory("PastResetWaits") -> TCFuture<void>
+			{
+				auto Start = NTime::CTime::fs_NowUTC();
+
+				auto Exhausted = fAnswer(403, {});
+				Exhausted.m_Headers["X-RateLimit-Remaining"] = "0";
+				Exhausted.m_Headers["X-RateLimit-Reset"] = CStr::fs_ToStr(NTime::CTimeConvert(Start).f_UnixSeconds() - 1);
+
+				auto Outcome = co_await Provider
+					(
+						&CAnswerGitHub::f_Request
+						, TCVector<CHttpClientActor::CResult>{Exhausted, fAnswer(200, {})}
+						, CAnswerGitHub::ERequestIdempotency::mc_Idempotent
+					)
+				;
+				DMibExpect(Outcome.m_StatusCode, ==, 200u);
+				DMibExpect(Outcome.m_nSends, ==, 2u);
+				DMibExpect((NTime::CTime::fs_NowUTC() - Start).f_GetSecondsFraction(), >=, 0.9);
+				co_return {};
+			};
+
+			DMibTestCategory("ServerClock") -> TCFuture<void>
+			{
+				CStr ServerDate = "Wed, 02 Dec 2026 18:01:19 GMT";
+				auto ServerTime = CGitHub::fs_ParseHttpDate(ServerDate);
+				DMibExpect(ServerTime, ==, NTime::CTimeConvert::fs_CreateTime(2026, 12, 2, 18, 1, 19));
+				DMibExpectFalse(CGitHub::fs_ParseHttpDate("2026-12-02T18:01:19Z").f_IsValid());
+				DMibExpectFalse(CGitHub::fs_ParseHttpDate("Wed, 02 Foo 2026 18:01:19 GMT").f_IsValid());
+
+				// GitHub's clock behind this one, where the reset is past: the wait is measured on GitHub's clock
+				auto Exhausted = fAnswer(403, {});
+				Exhausted.m_Headers["X-RateLimit-Remaining"] = "0";
+				Exhausted.m_Headers["X-RateLimit-Reset"] = CStr::fs_ToStr(NTime::CTimeConvert(ServerTime).f_UnixSeconds() + 1);
+				Exhausted.m_Headers["Date"] = ServerDate;
+
+				auto Start = NTime::CTime::fs_NowUTC();
+				auto Outcome = co_await Provider
+					(
+						&CAnswerGitHub::f_Request
+						, TCVector<CHttpClientActor::CResult>{Exhausted, fAnswer(200, {})}
+						, CAnswerGitHub::ERequestIdempotency::mc_Idempotent
+					)
+				;
+				DMibExpect(Outcome.m_StatusCode, ==, 200u);
+				DMibExpect(Outcome.m_nSends, ==, 2u);
+				DMibExpect((NTime::CTime::fs_NowUTC() - Start).f_GetSecondsFraction(), >=, 1.9);
+				co_return {};
+			};
+
+			DMibTestCategory("LongResetFails") -> TCFuture<void>
+			{
+				auto Outcome = co_await Provider(&CAnswerGitHub::f_Request, TCVector<CHttpClientActor::CResult>{fAnswer(403, "3600")}, CAnswerGitHub::ERequestIdempotency::mc_Idempotent);
+				DMibExpect(Outcome.m_StatusCode, ==, 403u);
+				DMibExpect(Outcome.m_nSends, ==, 1u);
+				co_return {};
+			};
+
+			DMibTestCategory("PermissionErrorNotRetried") -> TCFuture<void>
+			{
+				auto Outcome = co_await Provider(&CAnswerGitHub::f_Request, TCVector<CHttpClientActor::CResult>{fAnswer(403, {})}, CAnswerGitHub::ERequestIdempotency::mc_Idempotent);
+				DMibExpect(Outcome.m_StatusCode, ==, 403u);
+				DMibExpect(Outcome.m_nSends, ==, 1u);
+				co_return {};
+			};
+
+			DMibTestCategory("PointsPerWindow") -> TCFuture<void>
+			{
+				TCActor<NMib::NGit::CGitHubRequestLimiter> Limiter = fg_Construct(umint(4), uint32(2), 1.0);
+				auto DestroyLimiter = co_await fg_AsyncDestroy(Limiter);
+
+				auto Start = NTime::CTime::fs_NowUTC();
+				for (umint iAcquire = 0; iAcquire < 2; ++iAcquire)
+					co_await Limiter(&NMib::NGit::CGitHubRequestLimiter::f_Acquire, 1u, NTime::CTime());
+
+				DMibExpect((NTime::CTime::fs_NowUTC() - Start).f_GetSecondsFraction(), <, 0.5);
+
+				co_await Limiter(&NMib::NGit::CGitHubRequestLimiter::f_Acquire, 1u, NTime::CTime());
+				DMibExpect((NTime::CTime::fs_NowUTC() - Start).f_GetSecondsFraction(), >=, 0.9);
+
+				co_return {};
+			};
+
+			DMibTestCategory("NotAfter") -> TCFuture<void>
+			{
+				TCActor<NMib::NGit::CGitHubRequestLimiter> Limiter = fg_Construct(umint(4), uint32(1), 60.0);
+				auto DestroyLimiter = co_await fg_AsyncDestroy(Limiter);
+
+				auto Past = NTime::CTime::fs_NowUTC() - NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(1.0);
+				auto Late = co_await Limiter(&NMib::NGit::CGitHubRequestLimiter::f_Acquire, 1u, Past);
+				DMibExpectFalse(bool(Late));
+
+				// Nothing was charged: the single point of the window is still free
+				auto Start = NTime::CTime::fs_NowUTC();
+				auto Slot = co_await Limiter(&NMib::NGit::CGitHubRequestLimiter::f_Acquire, 1u, NTime::CTime());
+				DMibExpectTrue(bool(Slot));
+				DMibExpect((NTime::CTime::fs_NowUTC() - Start).f_GetSecondsFraction(), <, 0.5);
+
+				co_return {};
+			};
+
+			DMibTestCategory("ShortWait") -> TCFuture<void>
+			{
+				TCActor<NMib::NGit::CGitHubRequestLimiter> Limiter = fg_Construct();
+				auto DestroyLimiter = co_await fg_AsyncDestroy(Limiter);
+
+				// Shorter than the millisecond fg_Timeout needs
+				co_await Limiter(&NMib::NGit::CGitHubRequestLimiter::f_Pause, 0.0005);
+				co_await Limiter(&NMib::NGit::CGitHubRequestLimiter::f_Acquire, 1u, NTime::CTime());
+
+				co_return {};
+			};
+
+			DMibTestCategory("AttemptsLimited") -> TCFuture<void>
+			{
+				auto Outcome = co_await Provider(&CAnswerGitHub::f_Request, TCVector<CHttpClientActor::CResult>{fAnswer(429, "0")}, CAnswerGitHub::ERequestIdempotency::mc_Idempotent);
+				DMibExpect(Outcome.m_StatusCode, ==, 429u);
+				DMibExpect(Outcome.m_nSends, ==, 5u);
 				co_return {};
 			};
 

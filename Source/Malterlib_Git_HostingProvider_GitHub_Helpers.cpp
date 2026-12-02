@@ -23,6 +23,31 @@ namespace NMib::NGit
 		co_return CRepositorySlug{.m_Owner = RepoSplit[0], .m_Name = RepoSplit[1]};
 	}
 
+	// Parses the Date header of an HTTP response, such as Wed, 02 Dec 2026 18:01:19 GMT. Returns an invalid time for anything else.
+	NTime::CTime CGitHostingProvider_GitHub::fs_ParseHttpDate(CStr const &_Date)
+	{
+		CStr WeekDay;
+		int32 Day = 0;
+		CStr MonthName;
+		int64 Year = 0;
+		int32 Hour = 0;
+		int32 Minute = 0;
+		int32 Second = 0;
+		aint nParsed = 0;
+
+		(CStr::CParse("{}, {} {} {} {}:{}:{} GMT") >> WeekDay >> Day >> MonthName >> Year >> Hour >> Minute >> Second).f_Parse(_Date.f_Trim(), nParsed);
+
+		if (nParsed != 7)
+			return {};
+
+		TCVector<CStr> const MonthNames = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+		aint iMonth = MonthNames.f_Contains(MonthName);
+		if (iMonth < 0)
+			return {};
+
+		return fs_ParseTime("{}-{sj2,sf0}-{sj2,sf0}T{sj2,sf0}:{sj2,sf0}:{sj2,sf0}Z"_f << Year << (iMonth + 1) << Day << Hour << Minute << Second);
+	}
+
 	// Parses the UTC timestamps GitHub returns, such as 2026-10-12T07:43:04Z. Returns an invalid time for anything else.
 	NTime::CTime CGitHostingProvider_GitHub::fs_ParseTime(CStr const &_Time)
 	{
