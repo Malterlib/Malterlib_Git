@@ -341,7 +341,7 @@ namespace NMib::NGit
 		static CWorkflowJob fsp_ParseWorkflowJob(CJsonSorted const &_Json);
 		static CPullRequestFeedback fsp_ParsePullRequestFeedbackItem(CJsonSorted const &_Json, EPullRequestFeedbackKind _Kind);
 		TCFuture<CPreparedLogin> fp_PrepareLogin(CEJsonSorted _LoginDetails);
-		TCFuture<void> fp_EnsureAccessToken();
+		TCFuture<CAccessToken> fp_EnsureAccessToken();
 		TCFuture<void> fp_RenewAccessToken();
 		TCFuture<CJsonSorted> fp_AppApi(CHttpClientActor::EMethod _Method, CStr _Path, CStr _ErrorDescription, uint32 _ExpectedStatus, CJsonSorted _PostBody = {});
 		TCFuture<CStr> fp_InstallationID(CStr _FallbackOwner, CStr _FallbackRepository);

@@ -105,23 +105,38 @@ namespace NMib::NGit
 		co_return CJsonSorted::fs_FromString(Result.m_Body);
 	}
 
-	/// Creates a new installation token when logged in as a GitHub App and the current one is missing or about to expire
-	TCFuture<void> CGitHostingProvider_GitHub::fp_EnsureAccessToken()
+	/// Returns the token of the login the call started under. When logged in as a GitHub App, creates a new installation token first if
+	/// the current one is missing or about to expire. Callers use the returned token instead of reading mp_Token after the call, since a
+	/// later login can replace mp_Token before they resume.
+	auto CGitHostingProvider_GitHub::fp_EnsureAccessToken() -> TCFuture<CAccessToken>
 	{
+		uint64 LoginGeneration = mp_LoginGeneration;
+		auto fCurrentToken = [&]() -> CAccessToken
+			{
+				CAccessToken AccessToken;
+				AccessToken.m_Token = mp_Token;
+				if (mp_AppLogin)
+					AccessToken.m_Expires = mp_AppLogin->m_TokenExpires;
+
+				return AccessToken;
+			}
+		;
+
 		while (true)
 		{
 			if (!mp_AppLogin)
-				co_return {};
+				co_return fCurrentToken();
 
 			auto RenewTime = NTime::CTime::fs_NowUTC() + NTime::CTimeSpanConvert::fs_CreateSpanFromSeconds(gc_AccessTokenRenewMargin);
 			if (mp_Token && mp_AppLogin->m_TokenExpires.f_IsValid() && RenewTime < mp_AppLogin->m_TokenExpires)
-				co_return {};
+				co_return fCurrentToken();
 
 			if (!mp_AccessTokenRenewalWaiters)
 				break;
 
 			// Calls that need a token while one is being created wait for that one instead of each creating another. A renewal for a
-			// login that a later login replaced fails, so a call made after the later login checks again once that renewal ends.
+			// login that a later login replaced fails, so a call made after the later login checks again once that renewal ends. Only one
+			// renewal runs at a time, so such a call waits for the stale renewal, which the HTTP client's stall timeout bounds.
 			bool bRenewalForCurrentLogin = mp_AccessTokenRenewalLoginGeneration == mp_LoginGeneration;
 
 			TCPromiseFuturePair<void> Pair;
@@ -129,12 +144,16 @@ namespace NMib::NGit
 			mp_AccessTokenRenewalWaiters->f_Insert(fg_Move(Pair.m_Promise));
 			auto RenewalResult = co_await fg_Move(Future).f_Wrap();
 
+			// The call must not go on with the credentials of a login that replaced the one it started under.
+			if (mp_LoginGeneration != LoginGeneration)
+				co_return DMibErrorInstance("The GitHub login changed while the call waited for an installation token");
+
 			if (bRenewalForCurrentLogin)
 			{
 				if (!RenewalResult)
 					co_return RenewalResult.f_GetException();
 
-				co_return {};
+				co_return fCurrentToken();
 			}
 		}
 
@@ -155,7 +174,10 @@ namespace NMib::NGit
 		if (!Result)
 			co_return Result.f_GetException();
 
-		co_return {};
+		if (mp_LoginGeneration != LoginGeneration)
+			co_return DMibErrorInstance("The GitHub login changed while the call waited for an installation token");
+
+		co_return fCurrentToken();
 	}
 
 	/// Returns the installation ID selected by the App login. If the login selects no installation, the function requires _FallbackOwner
@@ -487,14 +509,7 @@ namespace NMib::NGit
 
 	auto CGitHostingProvider_GitHub::f_GetAccessToken() -> TCFuture<CAccessToken>
 	{
-		co_await fp_EnsureAccessToken();
-
-		CAccessToken AccessToken;
-		AccessToken.m_Token = mp_Token;
-		if (mp_AppLogin)
-			AccessToken.m_Expires = mp_AppLogin->m_TokenExpires;
-
-		co_return fg_Move(AccessToken);
+		co_return co_await fp_EnsureAccessToken();
 	}
 
 	/// Returns an installation token for the caller with optional repository and permission limits. The provider uses its own token when
