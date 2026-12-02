@@ -24,7 +24,7 @@ namespace NMib::NGit::NGitPolicyManager
 				{
 					Auditor.f_Info
 						(
-							"{}Appying policy '{}' resulted in created branch protection rule for branch pattern '{}' on '{}'"_f
+							"{}Applying policy '{}' resulted in created branch protection rule for branch pattern '{}' on '{}'"_f
 							<< fp_PretendDescription()
 							<< _PolicyName
 							<< _Name
@@ -38,7 +38,7 @@ namespace NMib::NGit::NGitPolicyManager
 				{
 					Auditor.f_Warning
 						(
-							"{}Appying policy '{}' resulted in updated branch protection rule for branch pattern '{}' on '{}'. Updated values:\n{}"_f
+							"{}Applying policy '{}' resulted in updated branch protection rule for branch pattern '{}' on '{}'. Updated values:\n{}"_f
 							<< fp_PretendDescription()
 							<< _PolicyName
 							<< _Name

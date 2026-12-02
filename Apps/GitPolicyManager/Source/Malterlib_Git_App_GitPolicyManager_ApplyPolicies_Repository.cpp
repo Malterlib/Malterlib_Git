@@ -35,7 +35,7 @@ namespace NMib::NGit::NGitPolicyManager
 				{
 					Auditor.f_Warning
 						(
-							"{}Appying policy '{}' resulted in updated repository properties on repository '{}'. Updated values:\n{}"_f
+							"{}Applying policy '{}' resulted in updated repository properties on repository '{}'. Updated values:\n{}"_f
 							<< fp_PretendDescription()
 							<< _PolicyName
 							<< _Repository

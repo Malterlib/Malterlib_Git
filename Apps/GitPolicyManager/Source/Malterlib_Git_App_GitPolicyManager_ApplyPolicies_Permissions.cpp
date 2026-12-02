@@ -27,7 +27,7 @@ namespace NMib::NGit::NGitPolicyManager
 				, .m_HostingProvider = _HostingProvider
 				, .m_fOnCreate = g_ActorFunctor / [=, this](CStr _Name, CStr _CreatedValues) -> TCFuture<void>
 				{
-					Auditor.f_Info("{}Appying policy '{}' resulted in add permissions to repository '{}': {}"_f << fp_PretendDescription() << _PolicyName << _Repository << _CreatedValues);
+					Auditor.f_Info("{}Applying policy '{}' resulted in add permissions to repository '{}': {}"_f << fp_PretendDescription() << _PolicyName << _Repository << _CreatedValues);
 
 					co_return {};
 				}
@@ -35,7 +35,7 @@ namespace NMib::NGit::NGitPolicyManager
 				{
 					Auditor.f_Warning
 						(
-							"{}Appying policy '{}' resulted in updated permissions on repository '{}': {}"_f << fp_PretendDescription() << _PolicyName << _Repository << _UpdatedValues
+							"{}Applying policy '{}' resulted in updated permissions on repository '{}': {}"_f << fp_PretendDescription() << _PolicyName << _Repository << _UpdatedValues
 						)
 					;
 
@@ -45,7 +45,7 @@ namespace NMib::NGit::NGitPolicyManager
 				{
 					Auditor.f_Warning
 						(
-							"{}Appying policy '{}' resulted in removed permissions on repository '{}': {}"_f << fp_PretendDescription() << _PolicyName << _Repository << _DeletedValues
+							"{}Applying policy '{}' resulted in removed permissions on repository '{}': {}"_f << fp_PretendDescription() << _PolicyName << _Repository << _DeletedValues
 						)
 					;
 
