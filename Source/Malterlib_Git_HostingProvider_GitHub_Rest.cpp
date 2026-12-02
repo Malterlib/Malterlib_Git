@@ -20,11 +20,11 @@ namespace NMib::NGit
 
 	TCFuture<TCMap<CStr, CStr>> CGitHostingProvider_GitHub::fp_GetRestHeaders()
 	{
-		co_await fp_EnsureAccessToken();
+		auto AccessToken = co_await fp_EnsureAccessToken();
 
 		TCMap<CStr, CStr> Headers = fsp_GetPublicRestHeaders();
-		if (mp_Token)
-			Headers["Authorization"] = "Bearer {}"_f << mp_Token;
+		if (AccessToken.m_Token)
+			Headers["Authorization"] = "Bearer {}"_f << AccessToken.m_Token;
 
 		co_return fg_Move(Headers);
 	}
