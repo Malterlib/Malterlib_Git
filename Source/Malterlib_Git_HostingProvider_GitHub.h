@@ -371,6 +371,7 @@ namespace NMib::NGit
 		uint64 mp_LoginAttempts = 0;                                        // Identifies the latest login attempt across key file reads.
 		TCOptional<CAppLogin> mp_AppLogin;
 		TCOptional<TCVector<TCPromise<void>>> mp_AccessTokenRenewalWaiters; // Set while a renewal runs, with the calls waiting for it
+		uint64 mp_AccessTokenRenewalLoginGeneration = 0;                    // The login generation of the running renewal
 	};
 }
 
