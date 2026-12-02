@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright © Unbroken AB -->
+<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
+
+<!-- The Malterlib logo (/opt/Source/MalterlibLogo/SVG/More Air.svg) behind a steel and glass shield, for the Git policy manager -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="74.8mm" height="74.8mm" viewBox="21.34 21.59 211.94 211.94">
+	<defs>
+		<g id="petals">
+			<path fill="#ffa600" d="M118.09,27.79c46.41-6.99,77.45,20.12,103.1,55.64,8.58,11.88-.98,28.31-15.55,26.72-43.14-4.71-82.25-18.64-100.29-58.67-4.58-10.17,
+				1.71-22.02,12.74-23.69Z"/>
+			<path fill="#f70" d="M123.9,46.39l75.19,42.84c9.38,5.34,4.32,19.71-6.34,18-35.95-5.75-65.45-18.35-82.03-47.53-4.89-8.61,
+				4.57-18.21,13.18-13.3Z"/>
+			<path fill="#ffa600" d="M49.77,187.62c-29.26-36.69-21.31-77.14-3.37-117.1,6-13.37,25.01-13.31,30.91.1,
+				17.5,39.72,24.98,80.55-.67,116.19-6.52,9.05-19.93,9.53-26.88.81Z"/>
+			<path fill="#f70" d="M62.97,173.29l-.5-86.53c-.06-10.79,14.91-13.59,18.76-3.51,13,
+				34,16.83,65.86-.15,94.81-5.01,8.54-18.06,5.14-18.11-4.76Z"/>
+			<path fill="#ffa600" d="M222.37,166.87c-17.15,43.69-56.15,57.02-99.73,61.47-14.58,1.49-24.03-15-15.37-26.82,
+				25.65-35.01,57.27-61.91,100.96-57.52,11.1,1.12,18.22,12.49,14.14,22.87Z"/>
+			<path fill="#f70" d="M203.35,162.6l-74.69,43.7c-9.32,5.45-19.22-6.11-12.42-14.49,22.95-28.26,
+				48.62-47.51,82.18-47.27,9.91.07,13.48,13.06,4.93,18.07Z"/>
+		</g>
+		<path id="shield" d="M 0 -60 C 20 -50 36 -47 50 -46 L 50 -4 C 50 32 28 54 0 66 C -28 54 -50 32 -50 -4 L -50 -46 C -36 -47 -20 -50 0 -60 Z"/>
+		<clipPath id="glassClip">
+			<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(0.9)"/>
+		</clipPath>
+		<!-- Faint tint so the glass reads as glass over transparent areas -->
+		<radialGradient id="glassTint" cx="0" cy="0" r="58" fx="-16" fy="-18" gradientUnits="userSpaceOnUse">
+			<stop offset="0" stop-color="#eaf6ff" stop-opacity="0.30"/>
+			<stop offset="1" stop-color="#9fc3dc" stop-opacity="0.45"/>
+		</radialGradient>
+		<!-- Darkening toward the edge of the glass sells its curvature -->
+		<radialGradient id="glassVignette" cx="0" cy="0" r="60" gradientUnits="userSpaceOnUse">
+			<stop offset="0.55" stop-color="#000" stop-opacity="0"/>
+			<stop offset="0.85" stop-color="#1a1a2a" stop-opacity="0.18"/>
+			<stop offset="1" stop-color="#1a1a2a" stop-opacity="0.45"/>
+		</radialGradient>
+		<linearGradient id="rimMetal" x1="-55" y1="-65" x2="55" y2="71" gradientUnits="userSpaceOnUse">
+			<stop offset="0" stop-color="#d9dee4"/>
+			<stop offset="0.35" stop-color="#7d8792"/>
+			<stop offset="0.6" stop-color="#3a4048"/>
+			<stop offset="1" stop-color="#1c1f24"/>
+		</linearGradient>
+		<!-- Light catching the top-left of the rim -->
+		<linearGradient id="rimGlint" x1="-55" y1="-65" x2="10" y2="5" gradientUnits="userSpaceOnUse">
+			<stop offset="0" stop-color="#fff" stop-opacity="0.9"/>
+			<stop offset="0.6" stop-color="#fff" stop-opacity="0"/>
+		</linearGradient>
+		<linearGradient id="edgeLight" x1="45" y1="55" x2="-45" y2="-55" gradientUnits="userSpaceOnUse">
+			<stop offset="0" stop-color="#fff" stop-opacity="0.65"/>
+			<stop offset="0.5" stop-color="#fff" stop-opacity="0"/>
+			<stop offset="1" stop-color="#fff" stop-opacity="0.25"/>
+		</linearGradient>
+		<radialGradient id="sheen" cx="-17" cy="-24" r="40" gradientUnits="userSpaceOnUse">
+			<stop offset="0" stop-color="#fff" stop-opacity="0.28"/>
+			<stop offset="1" stop-color="#fff" stop-opacity="0"/>
+		</radialGradient>
+		<!-- Polished steel check mark, lit from the top left like the rim -->
+		<linearGradient id="checkSteel" x1="-26" y1="-30" x2="10" y2="34" gradientUnits="userSpaceOnUse">
+			<stop offset="0" stop-color="#ffffff"/>
+			<stop offset="0.45" stop-color="#d4dae0"/>
+			<stop offset="1" stop-color="#8d97a1"/>
+		</linearGradient>
+		<filter id="shadowBlur" x="-30%" y="-30%" width="160%" height="160%">
+			<feGaussianBlur stdDeviation="3.5"/>
+		</filter>
+		<filter id="checkShadowBlur" x="-30%" y="-30%" width="160%" height="160%">
+			<feGaussianBlur stdDeviation="1.6"/>
+		</filter>
+	</defs>
+	<use xlink:href="#petals" href="#petals"/>
+	<g transform="translate(150 92)">
+	<!-- Shadow of the shield on the logo -->
+	<g opacity="0.38" filter="url(#shadowBlur)">
+		<use xlink:href="#shield" href="#shield" transform="translate(5 8) scale(1.0)" fill="#000" fill-opacity="0.25" stroke="#000" stroke-width="10"/>
+	</g>
+	<!-- The logo seen through the thick glass, a little magnified, drawn again so that the shadow doesn't darken it -->
+	<g clip-path="url(#glassClip)">
+		<use xlink:href="#petals" href="#petals" transform="scale(1.2) translate(-150 -92)"/>
+		<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(1.0)" fill="url(#glassTint)"/>
+		<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(1.0)" fill="url(#glassVignette)"/>
+	</g>
+	<!-- Rim: metal band with dark edges and a glint, so it reads as a rounded bar -->
+	<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(1.0)" fill="none" stroke="url(#rimMetal)" stroke-width="10" stroke-linejoin="round"/>
+	<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(0.97)" fill="none" stroke="#000" stroke-opacity="0.18" stroke-width="3"/>
+	<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(1.035)" fill="none" stroke="url(#rimGlint)" stroke-width="2.2" stroke-linejoin="round"/>
+	<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(1.09)" fill="none" stroke="#111" stroke-opacity="0.6" stroke-width="0.8" stroke-linejoin="round"/>
+	<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(0.905)" fill="none" stroke="#111" stroke-opacity="0.7" stroke-width="0.8" stroke-linejoin="round"/>
+	<!-- Glass: bright refraction edge, soft sheen and specular reflections -->
+	<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(0.875)" fill="none" stroke="url(#edgeLight)" stroke-width="1.6" stroke-linejoin="round"/>
+	<g clip-path="url(#glassClip)">
+		<use xlink:href="#shield" href="#shield" transform="translate(0 0) scale(1.0)" fill="url(#sheen)"/>
+	</g>
+	<path d="M -37 -22 C -36 -33 -22 -39 -6 -45" fill="none" stroke="#fff" stroke-opacity="0.8" stroke-width="5.06" stroke-linecap="round"/>
+	<circle cx="-27" cy="-27" r="2.07" fill="#fff" opacity="0.85"/>
+	<path d="M 20 40 C 27 33 32 25 35 16" fill="none" stroke="#fff" stroke-opacity="0.35" stroke-width="2.76" stroke-linecap="round"/>
+	<!-- Check mark: the policies hold -->
+	<g opacity="0.55" filter="url(#checkShadowBlur)" transform="translate(2 3)">
+		<path d="M -24 4 L -7 21 L 25 -16" fill="none" stroke="#000" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+	</g>
+	<path d="M -24 4 L -7 21 L 25 -16" fill="none" stroke="#1c1f24" stroke-width="13.6" stroke-linecap="round" stroke-linejoin="round"/>
+	<path d="M -24 4 L -7 21 L 25 -16" fill="none" stroke="url(#checkSteel)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+	<path d="M -25 1.5 L -8 18" fill="none" stroke="#fff" stroke-opacity="0.7" stroke-width="1.6" stroke-linecap="round"/>
+	</g>
+</svg>
