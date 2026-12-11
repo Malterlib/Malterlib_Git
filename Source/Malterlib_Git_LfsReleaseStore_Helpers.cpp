@@ -162,8 +162,8 @@ namespace NMib::NGit
 		auto ExceptionCapture = co_await g_CaptureExceptions;
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
 
-		auto RemoteFuture = fg_LaunchGit({"remote", "get-url", _Remote}, mp_WorkingDirectory);
-		auto EnvironmentFuture = fg_LaunchGit({"lfs", "env"}, mp_WorkingDirectory);
+		auto RemoteFuture = fg_LaunchGit({"remote", "get-url", _Remote}, mp_WorkingDirectory, mp_GitEnvironment);
+		auto EnvironmentFuture = fg_LaunchGit({"lfs", "env"}, mp_WorkingDirectory, mp_GitEnvironment);
 
 		mp_RemoteUrl = (co_await fg_Move(RemoteFuture)).f_Trim();
 
@@ -188,9 +188,12 @@ namespace NMib::NGit
 		mp_LastRemoteUrl.f_Clear();
 		mp_LfsReleaseTargetHash.f_Clear();
 		mp_bLfsReleaseTargetInitialized = false;
-		mp_bLoggedIn = false;
-		mp_pLoginState.f_Clear();
-		mp_pLoginStateNonInteractive.f_Clear();
+		if (!mp_bBorrowedHostingProvider)
+		{
+			mp_bLoggedIn = false;
+			mp_pLoginState.f_Clear();
+			mp_pLoginStateNonInteractive.f_Clear();
+		}
 
 		mp_HostingProviderProtocol = Url.f_GetScheme();
 		mp_HostingProviderHost = Url.f_GetHost();
@@ -209,7 +212,8 @@ namespace NMib::NGit
 		// release-asset CDN (no API, no rate limits) and should never prompt
 		// the user. fp_EnsureLogin runs the credential fetch + provider login
 		// lazily, on demand, exactly once per remote.
-		mp_HostingProvider = CGitHostingProvider::fs_CreateHostingProvider("CGitHostingProviderFactory_CGitHostingProvider_GitHub");
+		if (!mp_bBorrowedHostingProvider)
+			mp_HostingProvider = CGitHostingProvider::fs_CreateHostingProvider("CGitHostingProviderFactory_CGitHostingProvider_GitHub");
 
 		if (!mp_HostingProvider)
 			co_return DMibErrorInstance("GitHub hosting provider not available");

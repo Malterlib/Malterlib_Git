@@ -20,6 +20,9 @@ namespace NMib::NGit
 
 	TCFuture<void> CLfsReleaseStoreService::f_UpdateReleaseIndex(CStr _Remote, EUpdateReleaseIndexOption _Options, TCFunction<void (CStr const &_Output)> _fOutputConsole)
 	{
+		if (mp_bBorrowedHostingProvider)
+			co_return DMibErrorInstance("This release store service cannot update the release index with a borrowed provider login");
+
 		mp_fOutputConsole = _fOutputConsole;
 
 		co_await fp_Init(_Remote);

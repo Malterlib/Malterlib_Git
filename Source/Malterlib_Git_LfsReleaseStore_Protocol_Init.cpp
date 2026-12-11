@@ -14,6 +14,9 @@ namespace NMib::NGit
 
 		CStr Remote = _Packet["remote"].f_String();
 
+		if (mp_bBorrowedHostingProvider && mp_CurrentOperation != "download")
+			co_return DMibErrorInstance("This transfer agent supports downloads only");
+
 		co_await fp_Init(Remote);
 
 		co_await mp_pCommandLine->f_StdOut("{}\n");

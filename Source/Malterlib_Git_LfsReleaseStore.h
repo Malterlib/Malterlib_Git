@@ -19,6 +19,14 @@ namespace NMib::NGit
 		};
 
 		CLfsReleaseStoreService(NStorage::TCSharedPointer<NConcurrency::CCommandLineControl> const &_pCommandLine, NStr::CStr const &_WorkingDirectory);
+		CLfsReleaseStoreService
+			(
+				NStorage::TCSharedPointer<NConcurrency::CCommandLineControl> const &_pCommandLine
+				, NStr::CStr const &_WorkingDirectory
+				, NConcurrency::TCActor<CGitHostingProvider> const &_HostingProvider
+				, CSystemEnvironment const &_GitEnvironment
+			)
+		;
 
 		NConcurrency::TCFuture<void> f_InitService();
 		NConcurrency::TCFuture<void> f_WaitForExit();
@@ -135,7 +143,9 @@ namespace NMib::NGit
 		NFunction::TCFunction<void (NStr::CStr const &_Output)> mp_fOutputConsole;
 		NStorage::TCSharedPointer<CLoginState> mp_pLoginState;
 		NStorage::TCSharedPointer<CLoginState> mp_pLoginStateNonInteractive;
+		CSystemEnvironment mp_GitEnvironment;     // Overrides for `git remote get-url` and `git lfs env`
 		bool mp_bLfsReleaseTargetInitialized = false;
 		bool mp_bLoggedIn = false;
+		bool mp_bBorrowedHostingProvider = false; // The service leaves provider destruction to the caller
 	};
 }

@@ -144,6 +144,13 @@ namespace NMib::NGit
 		}
 		else if (Event == "upload")
 		{
+			if (mp_bBorrowedHostingProvider)
+			{
+				co_await fp_SendProcessError(Packet["oid"].f_String(), 1, "This transfer agent supports downloads only");
+
+				co_return {};
+			}
+
 			auto Result = co_await fp_Protocol_Upload(Packet).f_Wrap();
 			if (!Result)
 				co_await fp_SendProcessError(mp_CurrentObjectID, 1, Result.f_GetExceptionStr());
