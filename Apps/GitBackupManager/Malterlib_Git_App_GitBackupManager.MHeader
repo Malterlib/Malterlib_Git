@@ -1,0 +1,74 @@
+// Copyright © Unbroken AB
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+%Target "Lib_Malterlib_Git_GitBackupManager"
+{
+	Property
+	{
+	}
+	Target
+	{
+		Type "StaticLibrary"
+		BaseName "Malterlib_Git_GitBackupManager"
+		Group "Apps"
+	}
+	%Group "Source"
+	{
+		%File "Source/Malterlib_Git_App_*"
+	}
+	%Dependency "Lib_Malterlib_Git"
+	{
+		Dependency.Indirect true
+	}
+	%Dependency "Lib_Malterlib_Web"
+	{
+		Dependency.Indirect true
+	}
+	%Dependency "Lib_Malterlib_Cloud"
+	{
+		Dependency.Indirect true
+	}
+	%Dependency "Lib_Malterlib"
+	{
+		Dependency.Indirect true
+	}
+}
+
+%Target "Malterlib_Git_GitBackupManager"
+{
+	Property
+	{
+		ProductName "Malterlib Git Backup Manager"
+		MalterlibTestApp true
+		MalterlibPostCopyProject "Malterlib_Git_GitBackupManager"
+		{
+			!!MalterlibPostCopyProject undefined
+		}
+		MalterlibTargetNameType "Normal"
+		MalterlibCloudVersionInfo_RunAsUser "MalterlibGitBackupManager"
+		MalterlibCloudVersionInfo_RunAsGroup "MalterlibGitBackupManager"
+		MalterlibCloudTarBinDirectory "." // The release store agent looks beside the executable for bsdtar.
+	}
+	Target
+	{
+		DebuggerCommandArguments ["--daemon-run-debug"]
+		BaseFileName "GitBackupManager"
+		Group "Apps"
+		ExtraGroups =+ "{Malterlib}/{CloudTarBinaries}"
+	}
+	%Group "Source"
+	{
+		%File "Source/Malterlib_Git_AppLocal_*"
+	}
+	%Dependency "Lib_Malterlib_Git_GitBackupManager"
+}
+
+Property
+{
+	Malterlib_App_Enable_GitBackupManager: bool = true
+
+	Malterlib_Git_App_Targets =+ "Malterlib_Git_GitBackupManager"
+	{
+		!!Malterlib_App_Enable_GitBackupManager true
+	}
+}
