@@ -28,6 +28,8 @@ namespace NMib::NGit
 		}
 	}
 
+	/// Returns team permissions and a user map keyed by login. For direct collaborators, GitHub's `role_name` gives the highest role across
+	/// all grants, including team and organization access. Unexpired invitations fill in roles for users absent from the map, with no pending marker.
 	auto CGitHostingProvider_GitHub::f_GetRepositoryPermissions(CStr _Repository) -> TCFuture<CRepositoryPermissions>
 	{
 		co_await ECoroutineFlag_CaptureMalterlibExceptions;
@@ -44,7 +46,40 @@ namespace NMib::NGit
 		for (auto &User : Users.f_Array())
 			OutPermissions.m_UserPermissions[User["login"].f_String()] = User["role_name"].f_String();
 
+		// Count pending access so a policy does not invite the same user again. Keep any existing collaborator role.
+		for (auto &Invitation : (co_await fp_GetRepositoryInvitations(_Repository)).f_Entries())
+			OutPermissions.m_UserPermissions(Invitation.f_Key(), Invitation.f_Value().m_Role);
+
 		co_return fg_Move(OutPermissions);
+	}
+
+	/// Returns pending invitations keyed by invitee login. Skip expired invitations so the policy can send replacements.
+	auto CGitHostingProvider_GitHub::fp_GetRepositoryInvitations(CStr _Repository) -> TCFuture<TCMap<CStr, CRepositoryInvitation>>
+	{
+		auto const Invitations = co_await fp_RestApi("repos/{}/invitations"_f << _Repository, "Could not list pending invitations for GitHub repository '{}'"_f << _Repository);
+
+		if (!Invitations.f_IsArray())
+			co_return DMibErrorInstance("GitHub returned pending invitations for repository '{}' that are not an array"_f << _Repository);
+
+		TCMap<CStr, CRepositoryInvitation> OutInvitations;
+		for (auto &Invitation : Invitations.f_Array())
+		{
+			auto *pInvitee = Invitation.f_GetMember("invitee", EJsonType_Object);
+			if (!pInvitee)
+				continue;
+
+			if (fsp_GetJsonBool(Invitation, "expired"))
+				continue;
+
+			OutInvitations[fsp_GetJsonString(*pInvitee, "login")] = CRepositoryInvitation
+				{
+					.m_ID = "{}"_f << fsp_GetJsonUnsigned(Invitation, "id")
+					, .m_Role = fsp_GetJsonString(Invitation, "permissions")
+				}
+			;
+		}
+
+		co_return fg_Move(OutInvitations);
 	}
 
 	/// The legacy permission of GET repos/{o}/{r}/collaborators/{username}/permission: "admin", "write", "read" or "none". Unlike
@@ -61,8 +96,7 @@ namespace NMib::NGit
 		return Permission;
 	}
 
-	/// The user's effective permission on the repository, including access through teams and the organization, unlike
-	/// f_GetRepositoryPermissions, which lists direct collaborators only. A user GitHub doesn't know has "none".
+	/// Returns the user's effective permission, including access through teams and the organization. Returns "none" for an unknown user.
 	auto CGitHostingProvider_GitHub::f_GetCollaboratorPermission(CStr _Repository, CStr _User) -> TCFuture<CStr>
 	{
 		auto RepositorySlug = co_await fp_SplitRepositorySlug(_Repository);
@@ -106,9 +140,34 @@ namespace NMib::NGit
 			;
 		}
 
+		TCMap<CStr, CRepositoryInvitation> Invitations;
+		if (!_Permissions.m_UserPermissions.f_IsEmpty())
+			Invitations = co_await fp_GetRepositoryInvitations(_Repository);
+
 		for (auto &Permission : _Permissions.m_UserPermissions)
 		{
 			auto &User = _Permissions.m_UserPermissions.fs_GetKey(Permission);
+
+			// The invitation endpoint accepts only built-in roles. Use the collaborator request to invite the user with a custom role.
+			CStr Role = fg_PermissionToRole(Permission);
+			auto *pInvitation = Invitations.f_FindEqual(User);
+			if (pInvitation && (Role == "read" || Role == "triage" || Role == "write" || Role == "maintain" || Role == "moderate" || Role == "admin"))
+			{
+				co_await
+					(
+						fp_RestApiPatch
+						(
+							"repos/{}/invitations/{}"_f << _Repository << pInvitation->m_ID
+							, {"permissions"_j= Role}
+							, "Could not update the invitation for '{}' to GitHub repository '{}'"_f << User << _Repository
+							, {}
+						)
+					)
+				;
+
+				continue;
+			}
+
 			co_await
 				(
 					fp_RestApiPut
@@ -145,8 +204,27 @@ namespace NMib::NGit
 			;
 		}
 
+		TCMap<CStr, CRepositoryInvitation> Invitations;
+		if (!_Users.f_IsEmpty())
+			Invitations = co_await fp_GetRepositoryInvitations(_Repository);
+
 		for (auto &User : _Users)
+		{
+			// The collaborator endpoint leaves pending invitations active. Withdraw them through the invitations endpoint.
+			if (auto *pInvitation = Invitations.f_FindEqual(User))
+			{
+				co_await fp_RestApiDelete
+					(
+						"repos/{}/invitations/{}"_f << _Repository << pInvitation->m_ID
+						, "Could not withdraw the invitation for '{}' to GitHub repository '{}'"_f << User << _Repository
+					)
+				;
+
+				continue;
+			}
+
 			co_await fp_RestApiDelete("repos/{}/collaborators/{}"_f << _Repository << User, "Failed to revoke user '{}' from repository '{}'"_f << User << _Repository);
+		}
 
 		co_return {};
 	}

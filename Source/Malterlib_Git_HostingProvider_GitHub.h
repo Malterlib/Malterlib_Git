@@ -245,6 +245,12 @@ namespace NMib::NGit
 			CStr m_Name;
 		};
 
+		struct CRepositoryInvitation
+		{
+			CStr m_ID;
+			CStr m_Role; // Role from the invitation response. Updates accept read, triage, write, maintain, moderate and admin.
+		};
+
 		struct CPreparedLogin
 		{
 			CStr m_Token;
@@ -314,6 +320,7 @@ namespace NMib::NGit
 		TCFuture<CStr> fp_GetRepositoryID(CStr _Repository, bool _bGraphQL);
 
 		TCFuture<CRepositorySlug> fp_SplitRepositorySlug(CStr _Repository);
+		TCFuture<TCMap<CStr, CRepositoryInvitation>> fp_GetRepositoryInvitations(CStr _Repository);
 
 		static CStr fsp_GetJsonString(CJsonSorted const &_Json, CStr const &_Member);
 		static uint64 fsp_GetJsonUnsigned(CJsonSorted const &_Json, CStr const &_Member);
