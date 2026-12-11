@@ -865,7 +865,7 @@ namespace NMib::NGit
 #else
 				, fsp_FieldTranslations<gc_FieldTranslations_Ruleset>()
 #endif
-				, 200
+				, {200}
 			)
 		;
 

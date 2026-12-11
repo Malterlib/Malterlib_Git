@@ -115,8 +115,9 @@ namespace NMib::NGit
 					(
 						"repos/{}/collaborators/{}"_f << _Repository << User
 						, {"permission"_j= fg_RoleToPermission(Permission)}
-						, "Failed to grant user '{}' acccess to repository '{}'"_f << User << _Repository
+						, "Could not grant '{}' access to GitHub repository '{}'"_f << User << _Repository
 						, {}
+						, {201, 204} // GitHub returns 201 for an invitation and 204 for a direct grant or update
 					)
 				)
 			;

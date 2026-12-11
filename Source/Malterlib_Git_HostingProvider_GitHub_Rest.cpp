@@ -479,7 +479,8 @@ namespace NMib::NGit
 		co_return fg_Move(ReturnJson);
 	}
 
-	TCFuture<void> CGitHostingProvider_GitHub::fp_RestApiPut(CStr _Path, CJsonSorted _Value, CStr _ErrorDescription, CFieldTranslations _FieldTranslation, uint32 _ExpectedStatus)
+	auto CGitHostingProvider_GitHub::fp_RestApiPut(CStr _Path, CJsonSorted _Value, CStr _ErrorDescription, CFieldTranslations _FieldTranslation, TCSet<uint32> _ExpectedStatuses)
+		-> TCFuture<void>
 	{
 		DMibRequire(!_Path.f_StartsWith("/"));
 
@@ -498,7 +499,7 @@ namespace NMib::NGit
 			)
 		;
 
-		if (Result.m_StatusCode != _ExpectedStatus)
+		if (!_ExpectedStatuses.f_Exists(Result.m_StatusCode))
 			co_return fp_GetRestError("{}: GitHub put request"_f << _ErrorDescription, Result, _FieldTranslation);
 
 		co_return {};

@@ -353,7 +353,7 @@ namespace NMib::NGit
 				, CJsonSorted{"message"_j= _Message, "event"_j= "DISMISS"}
 				, "Failed to dismiss review {} of pull request {} in repository '{}'"_f << _ReviewID << _Number << _Repository
 				, {}
-				, 200
+				, {200}
 			)
 		;
 
