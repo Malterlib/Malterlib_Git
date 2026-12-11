@@ -24,6 +24,9 @@ namespace NMib::NGit
 			if (auto *pParent = _RepositoryJson.f_GetMember("parent"))
 				NewRepo.m_ForkedFromRepository = (*pParent)["full_name"].f_String();
 
+			if (auto *pCloneUrl = _RepositoryJson.f_GetMember("clone_url", EJsonType_String))
+				NewRepo.m_CloneUrl = pCloneUrl->f_String();
+
 			if (_RepositoryJson["description"].f_IsString())
 				NewRepo.m_Description = _RepositoryJson["description"].f_String();
 

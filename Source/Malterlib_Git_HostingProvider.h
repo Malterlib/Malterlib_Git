@@ -588,6 +588,7 @@ namespace NMib::NGit
 		{
 			NStorage::TCOptional<NStr::CStr> m_ForkedFromRepository;
 			NStorage::TCOptional<NStr::CStr> m_Language;
+			NStr::CStr m_CloneUrl; // HTTPS clone URL, empty when the provider supplies none
 			CRepositoryStats m_Stats;
 			bool m_bHasPages = false;
 			bool m_bDisabled = false;
