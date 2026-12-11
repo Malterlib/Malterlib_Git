@@ -4,8 +4,8 @@
 #include <Mib/Core/Platform>
 
 #include <Mib/Encoding/JsonShortcuts>
-#include <Mib/File/File>
 #include <Mib/Git/HostingProvider>
+#include <Mib/Git/HostingProviderConfig>
 
 #include "Malterlib_Git_App_GitPolicyManager.h"
 
@@ -13,26 +13,13 @@ namespace NMib::NGit::NGitPolicyManager
 {
 	namespace
 	{
-		struct CNameFilter
-		{
-			CNameFilter(CEJsonSorted const &_Filters, CStr const &_IncludeKey, CStr const &_ExcludeKey, CStr const &_IncludeWildcardsKey, CStr const &_ExcludeWildcardsKey);
-
-			bool f_IsActive() const;
-			bool f_Matches(CStr const &_Name) const;
-
-			TCVector<CStr> m_Exclude;
-			TCVector<CStr> m_Include;
-			TCVector<CStr> m_ExcludeWildcards;
-			TCVector<CStr> m_IncludeWildcards;
-		};
-
 		struct CPolicy
 		{
 			bool f_Matches(CGitHostingProvider::CRepository const &_Repository) const;
 
 			CStr m_Name;
-			CNameFilter m_RepositoryFilter;
-			CNameFilter m_DefaultBranchFilter;
+			CGitNameFilter m_RepositoryFilter;
+			CGitNameFilter m_DefaultBranchFilter;
 			TCOptional<bool> m_IsPrivate; // Matches only repositories of this visibility when set
 			CEJsonSorted m_Policy;        // The sections of the policy merged with its fragments
 		};
@@ -45,44 +32,6 @@ namespace NMib::NGit::NGitPolicyManager
 			TCVector<CPolicy> m_Policies;
 			TCActor<CGitHostingProvider> m_HostingProvider;
 		};
-
-		CNameFilter::CNameFilter(CEJsonSorted const &_Filters, CStr const &_IncludeKey, CStr const &_ExcludeKey, CStr const &_IncludeWildcardsKey, CStr const &_ExcludeWildcardsKey)
-		{
-			if (auto pValue = _Filters.f_GetMember(_ExcludeKey))
-				m_Exclude = pValue->f_StringArray();
-
-			if (auto pValue = _Filters.f_GetMember(_IncludeKey))
-				m_Include = pValue->f_StringArray();
-
-			if (auto pValue = _Filters.f_GetMember(_ExcludeWildcardsKey))
-				m_ExcludeWildcards = pValue->f_StringArray();
-
-			if (auto pValue = _Filters.f_GetMember(_IncludeWildcardsKey))
-				m_IncludeWildcards = pValue->f_StringArray();
-		}
-
-		bool CNameFilter::f_IsActive() const
-		{
-			return !m_Include.f_IsEmpty() || !m_IncludeWildcards.f_IsEmpty();
-		}
-
-		bool CNameFilter::f_Matches(CStr const &_Name) const
-		{
-			if
-			(
-				f_IsActive()
-				&& m_Include.f_Contains(_Name) < 0
-				&& !NStr::fg_StrMatchesAnyWildcardInContainer<EMatchWildcardResult_WholeStringMatchedAndPatternExhausted>(_Name, m_IncludeWildcards)
-			)
-			{
-				return false;
-			}
-
-			if (m_Exclude.f_Contains(_Name) >= 0 || NStr::fg_StrMatchesAnyWildcardInContainer<EMatchWildcardResult_WholeStringMatchedAndPatternExhausted>(_Name, m_ExcludeWildcards))
-				return false;
-
-			return true;
-		}
 
 		bool CPolicy::f_Matches(CGitHostingProvider::CRepository const &_Repository) const
 		{
@@ -111,18 +60,6 @@ namespace NMib::NGit::NGitPolicyManager
 				DMibError("{} must be true or false"_f << _Name);
 
 			return pValue->f_Boolean();
-		}
-
-		void fg_CheckKeys(CEJsonSorted const &_Object, TCSet<CStr> const &_Keys, CStr const &_Where)
-		{
-			if (!_Object.f_IsObject())
-				DMibError("{} must be an object"_f << _Where);
-
-			for (auto &Member : _Object.f_Object())
-			{
-				if (!_Keys.f_FindEqual(Member.f_Name()))
-					DMibError("Unrecognized key '{}' in {}"_f << Member.f_Name() << _Where);
-			}
 		}
 
 		/// The keys of a policy that select its repositories. Its other keys are the policy itself.
@@ -181,8 +118,8 @@ namespace NMib::NGit::NGitPolicyManager
 			return CPolicy
 				{
 					.m_Name = pName->f_String()
-					, .m_RepositoryFilter = CNameFilter(Filters, "IncludeRepository", "ExcludeRepository", "IncludeRepositoryWildcards", "ExcludeRepositoryWildcards")
-					, .m_DefaultBranchFilter = CNameFilter(Filters, "IncludeDefaultBranch", "ExcludeDefaultBranch", "IncludeDefaultBranchWildcards", "ExcludeDefaultBranchWildcards")
+					, .m_RepositoryFilter = CGitNameFilter(Filters, "IncludeRepository", "ExcludeRepository", "IncludeRepositoryWildcards", "ExcludeRepositoryWildcards")
+					, .m_DefaultBranchFilter = CGitNameFilter(Filters, "IncludeDefaultBranch", "ExcludeDefaultBranch", "IncludeDefaultBranchWildcards", "ExcludeDefaultBranchWildcards")
 					, .m_IsPrivate = IsPrivate
 					, .m_Policy = fg_ResolveRepositoryPolicy(_Fragments, Sections)
 				}
@@ -253,7 +190,7 @@ namespace NMib::NGit::NGitPolicyManager
 			{
 				auto CaptureScope = co_await (g_CaptureExceptions % ("Invalid {}"_f << Where));
 
-				fg_CheckKeys(ConfigJson, {"Provider", "Authentication", "Organizations", "Policies"}, "the config");
+				fg_CheckConfigKeys(ConfigJson, {"Provider", "Authentication", "Organizations", "Policies"}, "the config").f_Access();
 
 				if (auto pProvider = ConfigJson.f_GetMember("Provider"))
 				{
@@ -300,19 +237,10 @@ namespace NMib::NGit::NGitPolicyManager
 
 		for (auto &Config : Configs)
 		{
-			Config.m_HostingProvider = CGitHostingProvider::fs_CreateHostingProvider(*Providers.f_FindEqual(Config.m_Provider));
-
-			// Resolve relative key paths from GitPolicyManager's root directory, regardless of the process working directory.
-			if (auto *pApp = Config.m_Authentication.f_IsObject() ? Config.m_Authentication.f_GetMember("App", EEJsonType_Object) : nullptr)
-			{
-				if (auto *pPrivateKeyFile = pApp->f_GetMember("PrivateKeyFile", EEJsonType_String))
-					*pPrivateKeyFile = CFile::fs_GetExpandedPath(pPrivateKeyFile->f_String(), mp_State.m_RootDirectory);
-			}
-
-			co_await
+			Config.m_HostingProvider = co_await
 				(
-					Config.m_HostingProvider(&CGitHostingProvider::f_Login, fg_Move(Config.m_Authentication))
-					% ("Could not log in to {} for {}"_f << Config.m_Provider << CStr::fs_Join(Config.m_Organizations, ", "))
+					fg_CreateLoggedInGitHostingProvider(Config.m_Provider, fg_Move(Config.m_Authentication), mp_State.m_RootDirectory)
+					% ("Failed to log in to {} for {}"_f << Config.m_Provider << CStr::fs_Join(Config.m_Organizations, ", "))
 				)
 			;
 

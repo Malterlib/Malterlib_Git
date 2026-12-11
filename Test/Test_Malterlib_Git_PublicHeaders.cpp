@@ -7,6 +7,7 @@
 #include <Mib/Git/Helpers/Credentials>
 #include <Mib/Git/Helpers/Launch>
 #include <Mib/Git/HostingProvider>
+#include <Mib/Git/HostingProviderConfig>
 #include <Mib/Git/Ignore>
 #include <Mib/Git/LfsReleaseStore>
 #include <Mib/Git/Policy>

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "Malterlib_Git_HostingProvider_GitHub.h"
+#include "Malterlib_Git_HostingProviderConfig.h"
 
 #include <Mib/Cryptography/PublicCrypto>
 #include <Mib/Encoding/JsonShortcuts>
@@ -9,20 +10,6 @@
 
 namespace NMib::NGit
 {
-	namespace
-	{
-		TCOptional<CStr> fg_UnrecognizedKey(CEJsonSorted const &_Object, TCSet<CStr> const &_Keys)
-		{
-			for (auto &Member : _Object.f_Object())
-			{
-				if (!_Keys.f_FindEqual(Member.f_Name()))
-					return Member.f_Name();
-			}
-
-			return {};
-		}
-	}
-
 	/// _LoginDetails is {"Token": "..."} for a token GitHub issued to a user, or a GitHub App installation:
 	/// {"App": {"AppID": "...", "PrivateKey": "<PEM>", "InstallationID": "..."}}, with "Repository": "owner/name" in place of
 	/// "InstallationID" to look up the installation. Use "PrivateKeyFile" in place of "PrivateKey" to read the PEM from disk.
