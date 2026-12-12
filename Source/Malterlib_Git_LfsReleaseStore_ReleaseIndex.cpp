@@ -16,6 +16,31 @@ namespace NMib::NGit
 	{
 		constexpr CStr gc_IndexAssetName = gc_Str<"lfs-index.json.zst">;
 		constexpr CStr gc_IndexTagName = gc_Str<"lfs/index">;
+		constexpr umint gc_MaxIndexSize = 128 * 1024 * 1024; // The most the decompressed index may hold
+
+		/// Whether `_Repository` is an owner/name slug, so that it can't add a query or fragment to a URL built from it.
+		bool fg_IsRepositorySlug(CStr const &_Repository)
+		{
+			umint nSeparators = 0;
+			for (auto Character : _Repository)
+			{
+				if (Character == '/')
+					++nSeparators;
+				else if (!fg_CharIsAnsiAlphabetical(Character) && !fg_CharIsNumber(Character) && Character != '.' && Character != '_' && Character != '-')
+					return false;
+			}
+
+			if (nSeparators != 1)
+				return false;
+
+			for (auto &Component : _Repository.f_Split("/"))
+			{
+				if (Component.f_IsEmpty() || Component == "." || Component == "..")
+					return false;
+			}
+
+			return true;
+		}
 	}
 
 	TCFuture<void> CLfsReleaseStoreService::f_UpdateReleaseIndex(CStr _Remote, EUpdateReleaseIndexOption _Options, TCFunction<void (CStr const &_Output)> _fOutputConsole)
@@ -284,6 +309,24 @@ namespace NMib::NGit
 		if (!IndexAsset || !IndexAsset->m_Label)
 			co_return fg_Move(Return);
 
+		CStr Hash;
+
+		aint nParsed = 0;
+
+		(CStr::CParse("{}: {}") >> Return.m_DecompressedSize >> Hash).f_Parse(IndexAsset->m_Label, nParsed);
+
+		if (nParsed != 2)
+			co_return fg_Move(Return);
+
+		// The label that declares the size is set by whoever uploads the index, so check it before downloading the index. Without the
+		// index, objects are looked up through the release API.
+		if (Return.m_DecompressedSize > gc_MaxIndexSize)
+		{
+			DMibLog(Warning, "Ignoring the LFS index of '{}', which declares {} bytes, more than the {} allowed", _Repository, Return.m_DecompressedSize, gc_MaxIndexSize);
+
+			co_return CPrivateReleaseIndexDownload();
+		}
+
 		TCSharedPointer<CByteVector> pReleaseData = fg_Construct();
 		co_await mp_HostingProvider
 			(
@@ -301,15 +344,6 @@ namespace NMib::NGit
 				}
 			)
 		;
-
-		CStr Hash;
-
-		aint nParsed = 0;
-
-		(CStr::CParse("{}: {}") >> Return.m_DecompressedSize >> Hash).f_Parse(IndexAsset->m_Label, nParsed);
-
-		if (nParsed != 2)
-			co_return fg_Move(Return);
 
 		Return.m_pData = fg_Move(pReleaseData);
 
@@ -356,19 +390,17 @@ namespace NMib::NGit
 			bKnowDecompressSize = true;
 		}
 
-		static constexpr umint c_MaxBufferSize = 128 * 1024 * 1024;
-
 		if (!bKnowDecompressSize)
-			DecompressedSize = fg_Min(fg_Max(pReleaseData->f_GetLen(), 16u) * 20u, c_MaxBufferSize);
+			DecompressedSize = fg_Min(fg_Max(pReleaseData->f_GetLen(), 16u) * 20u, gc_MaxIndexSize);
 
 		CByteVector DecompressedData;
 		DecompressedData.f_SetLen(DecompressedSize);
 
 		umint DecompressResult = ZSTD_decompress(DecompressedData.f_GetArray(), DecompressedSize, pReleaseData->f_GetArray(), pReleaseData->f_GetLen());
 
-		for (; !bKnowDecompressSize && ZSTD_getErrorCode(DecompressResult) == ZSTD_error_dstSize_tooSmall && DecompressedSize < c_MaxBufferSize;)
+		for (; !bKnowDecompressSize && ZSTD_getErrorCode(DecompressResult) == ZSTD_error_dstSize_tooSmall && DecompressedSize < gc_MaxIndexSize;)
 		{
-			DecompressedSize *= 2;
+			DecompressedSize = fg_Min(DecompressedSize * 2, gc_MaxIndexSize);
 			DecompressedData.f_SetLen(DecompressedSize);
 			DecompressResult = ZSTD_decompress(DecompressedData.f_GetArray(), DecompressedSize, pReleaseData->f_GetArray(), pReleaseData->f_GetLen());
 		}
@@ -385,17 +417,45 @@ namespace NMib::NGit
 		CStr IndexString((ch8 const *)DecompressedData.f_GetArray(), DecompressedSize);
 
 		auto IndexJson = CEJsonSorted::fs_FromString(IndexString);
+
+		// The index is uploaded like any other asset, so only use public URLs that download a release asset of the asset's repository.
+		TCMap<CStr, CStr> PublicDownloadUrlPrefixes;
 		for (auto &KeyValue : fg_Const(IndexJson).f_Object())
 		{
+			// An entry that can't be used is left out, so its object is looked up through the release API.
 			auto &Value = KeyValue.f_Value();
+			auto *pID = Value.f_GetMember("ID", EEJsonType_String);
+			auto *pRepository = Value.f_GetMember("Repository", EEJsonType_String);
+			auto *pPublicDownloadUrl = Value.f_GetMember("PublicDownloadUrl", EEJsonType_String);
+			auto *pSize = Value.f_GetMember("Size", EEJsonType_Integer);
+			auto *pCompressedSize = Value.f_GetMember("CompressedSize", EEJsonType_Integer);
+			if (!pID || !pRepository || !pPublicDownloadUrl || !pSize || !pCompressedSize)
+				continue;
+
+			CStr const &AssetRepository = pRepository->f_String();
+			CStr const &PublicDownloadUrl = pPublicDownloadUrl->f_String();
+			if (!fg_IsRepositorySlug(AssetRepository))
+				continue;
+
+			auto *pPrefix = PublicDownloadUrlPrefixes.f_FindEqual(AssetRepository);
+			if (!pPrefix)
+			{
+				// The URL of an empty tag and asset name ends in the two separators they would follow.
+				CStr Prefix = (co_await mp_HostingProvider(&CGitHostingProvider::f_GetPublicReleaseAssetUrl, AssetRepository, CStr(), CStr())).f_RemoveSuffix("/");
+				pPrefix = &(PublicDownloadUrlPrefixes[AssetRepository] = Prefix);
+			}
+
+			// The index writer takes the repository from the remote URL, which can spell it in another case than GitHub does.
+			if (!PublicDownloadUrl.f_StartsWithNoCase(*pPrefix))
+				continue;
 
 			auto &OutAsset = pCache->m_Assets[KeyValue.f_Name()];
 
-			OutAsset.m_ID = Value["ID"].f_String();
-			OutAsset.m_Repository = Value["Repository"].f_String();
-			OutAsset.m_PublicDownloadUrl = Value["PublicDownloadUrl"].f_String();
-			OutAsset.m_Size = Value["Size"].f_Integer();
-			OutAsset.m_CompressedSize = Value["CompressedSize"].f_Integer();
+			OutAsset.m_ID = pID->f_String();
+			OutAsset.m_Repository = AssetRepository;
+			OutAsset.m_PublicDownloadUrl = PublicDownloadUrl;
+			OutAsset.m_Size = pSize->f_Integer();
+			OutAsset.m_CompressedSize = pCompressedSize->f_Integer();
 		}
 
 		co_return pCache;

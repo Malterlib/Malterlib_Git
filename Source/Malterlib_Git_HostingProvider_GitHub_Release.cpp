@@ -52,12 +52,20 @@ namespace NMib::NGit
 			return Return;
 		}
 
+		/// Returns the numeric REST ID in `_Identifier`, or an empty string. The ID goes into an authenticated request path, and an
+		/// identifier can come from a release store's index, which anyone who can upload release assets controls.
 		CStr fg_GetRestID(CStr const &_Identifier)
 		{
 			for (auto &SubID : _Identifier.f_Split(","))
 			{
-				if (SubID.f_StartsWith("Rest:"))
-					return SubID.f_RemovePrefix("Rest:");
+				if (!SubID.f_StartsWith("Rest:"))
+					continue;
+
+				CStr RestID = SubID.f_RemovePrefix("Rest:");
+				if (!RestID.f_IsNumeric())
+					return {};
+
+				return RestID;
 			}
 
 			return {};

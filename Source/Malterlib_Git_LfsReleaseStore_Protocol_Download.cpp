@@ -8,6 +8,71 @@
 
 namespace NMib::NGit
 {
+	namespace
+	{
+		/// Checks the listing of `bsdtar -tvv --numeric-owner`, whose lines are mode, links, user, group, size, the modification time in
+		/// seconds and nanoseconds, and name, followed by a line with the archive's format. Unlike the date of -tv, the time doesn't
+		/// depend on the locale. Only tar formats are accepted, since other formats, such as streamed ZIP, can list an unknown size as 0.
+		/// Anyone who can upload a release asset controls the archive, and extracting a FIFO, a symbolic link or more data than the
+		/// object holds could stall the transfer or fill the disk. So every member must be a regular file, at most one small macOS
+		/// metadata member (._ file) may accompany the object, and the one object member must have the size Git LFS asked for.
+		TCWrapped<void> fg_CheckArchiveListing(CStr const &_Listing, uint64 _ObjectSize)
+		{
+			constexpr uint64 c_MaxMetadataSize = 64 * 1024;
+
+			umint nObjects = 0;
+			umint nMetadata = 0;
+			bool bTarFormat = false;
+			for (auto &Line : _Listing.f_SplitLine())
+			{
+				if (Line.f_StartsWith("Archive Format:"))
+				{
+					CStr Format = Line.f_RemovePrefix("Archive Format:");
+					bTarFormat = Format.f_Find("tar") >= 0 || Format.f_Find("pax") >= 0;
+					continue;
+				}
+
+				auto Fields = Line.f_Split<true>(" ");
+				if (Fields.f_IsEmpty())
+					continue;
+
+				if (Fields.f_GetLen() < 8)
+					return DMibErrorInstance("Unexpected line in the archive listing: {}"_f << Line);
+
+				bool bRegularFile = Fields[0].f_StartsWith("-");
+				uint64 MemberSize = Fields[4].f_ToInt(TCLimitsInt<uint64>::mc_Max);
+
+				// Only the name follows the seventh field, so the rest are the words of the name.
+				Fields.f_Remove(0, 7);
+				CStr Name = CStr::fs_Join(Fields, " ");
+
+				if (!bRegularFile)
+					return DMibErrorInstance("The archive member '{}' isn't a regular file"_f << Name);
+
+				if (Name.f_StartsWith("._"))
+				{
+					if (++nMetadata > 1 || MemberSize > c_MaxMetadataSize)
+						return DMibErrorInstance("The archive has more macOS metadata than one object needs, at '{}'"_f << Name);
+
+					continue;
+				}
+
+				if (MemberSize != _ObjectSize)
+					return DMibErrorInstance("The archive member '{}' has {} bytes instead of the object's {}"_f << Name << MemberSize << _ObjectSize);
+
+				++nObjects;
+			}
+
+			if (!bTarFormat)
+				return DMibErrorInstance("The archive isn't a tar archive");
+
+			if (nObjects != 1)
+				return DMibErrorInstance("Expected one object in the archive, found {}"_f << nObjects);
+
+			return {};
+		}
+	}
+
 	TCFuture<CStr> CLfsReleaseStoreService::fp_DownloadReleaseAsset(CReleaseAssetInfo _AssetInfo, bool _bPublic)
 	{
 		auto CheckDestroy = co_await f_CheckDestroyedOnResume();
@@ -284,14 +349,21 @@ namespace NMib::NGit
 				;
 			}
 
-			CProcessLaunchActor::CSimpleLaunch Launch
+			CStr Bsdtar = CFile::fs_GetProgramDirectory() / ("bsdtar" + CFile::mc_ExecutableExtension);
+
+			CProcessLaunchActor::CSimpleLaunch ListLaunch
 				(
-					CFile::fs_GetProgramDirectory() / ("bsdtar" + CFile::mc_ExecutableExtension)
-					, {"-xvf", FilePath}
+					Bsdtar
+					, {"-tvv", "--numeric-owner", "--passphrase", "-", "-f", FilePath} // A passphrase keeps bsdtar from prompting for one
 					, ExtractDirectory
 					, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode
 				)
 			;
+
+			CStr Listing = (co_await CProcessLaunchActor::fs_LaunchSimple(fg_Move(ListLaunch))).f_GetStdOut();
+			co_await fg_CheckArchiveListing(Listing, _AssetInfo.m_Size);
+
+			CProcessLaunchActor::CSimpleLaunch Launch(Bsdtar, {"-xvf", FilePath}, ExtractDirectory, CProcessLaunchActor::ESimpleLaunchFlag_GenerateExceptionOnNonZeroExitCode);
 
 			CStr ExtractedFiles = (co_await CompressLaunch(&CProcessLaunchActor::f_LaunchSimple, fg_Move(Launch))).f_GetStdErr().f_Trim();
 
@@ -334,7 +406,13 @@ namespace NMib::NGit
 
 		auto *pCachedInfo = _pIndexCache->m_Assets.f_FindEqual(mp_CurrentObjectID);
 		if (pCachedInfo)
+		{
+			// The archive check compares against this size, so it must be the size Git LFS asked for, not one the index claims.
+			if (pCachedInfo->m_Size != _Size)
+				co_return DMibErrorInstance("The release index lists {} bytes for object {}, but Git LFS asked for {}"_f << pCachedInfo->m_Size << mp_CurrentObjectID << _Size);
+
 			co_return *pCachedInfo;
+		}
 
 		co_await fp_EnsureLogin(true);
 
